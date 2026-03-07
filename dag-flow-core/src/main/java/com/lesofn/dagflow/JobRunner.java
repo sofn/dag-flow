@@ -82,7 +82,6 @@ public class JobRunner<C extends DagFlowContext> {
                             .collect(Collectors.toList());
                     collector.registerNode(node.getName(), node.getCommandType(), deps);
                 }
-
                 if (!CollectionUtils.isEmpty(node.getDepends())) {
                     CompletableFuture<?>[] depFutures = node.getDepends().stream()
                             .map(DagNode::getFuture)
@@ -102,6 +101,7 @@ public class JobRunner<C extends DagFlowContext> {
                     node.startNode(context);
                 }
             }
+
             CompletableFuture<?>[] nodeFutures = this.futureMap.values().toArray(new CompletableFuture[]{});
             if (timeoutMillis > 0) {
                 try {
