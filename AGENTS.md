@@ -89,7 +89,12 @@ git config core.hooksPath .githooks
 - `NodeAutoNamingSpec` — Auto node-name tests
 - `SpringBeanDagSpec` — `dependSpringBean()` / `createBySpringBean()` integration test
 - `SpringContextHolderSpec` — `SpringContextHolder` state and property tests
-- `TimeoutSpec` — Timeout tests
+- `TimeoutSpec` — Node-level and DAG-level timeout tests
+- `RetrySpec` — Lightweight retry mechanism tests
+- `ConditionalSpec` — Conditional execution (dependIf/dependIfNot) tests
+- `FallbackSpec` — Fallback / default value tests
+- `DynamicDagSpec` — Dynamic DAG assembly tests
+- `ReplaySpec` — Replay execution profiling tests
 - `TracingSpec` — OpenTelemetry tracing tests
 - `VirtualThreadSpec` — Virtual thread executor tests
 - Test fixtures: `test1/`, `test2/`, `testerror/`
