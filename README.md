@@ -25,7 +25,6 @@ Simplify multi-threaded task orchestration — declare dependencies, and the fra
 - **Auto-naming** — `node(Class)` auto-generates names (`fetchOrder#0`, `fetchOrder#1`, ...); `node(Function)` uses `node#0`, `node#1`, ...
 - **Lambda support** — `node()` accepts `Function<C, R>` or `Consumer<C>` for lightweight nodes
 - **Extensible architecture** — `JobBuilder` is designed for extension; create custom builders for third-party integrations
-- **Hystrix integration** — `dag-flow-hystrix` module wraps Netflix `HystrixCommand` into the DAG
 - **Resilience4j integration** — `dag-flow-resilience4j` module provides CircuitBreaker, Retry, Bulkhead, RateLimiter, TimeLimiter support
 - **Spring Boot Starter** — `dag-flow-spring-boot-starter` auto-configures dag-flow engine; `dependSpringBean()` works out of the box
 - **Virtual threads** — `useVirtualThreads()` enables Java 21 virtual threads for all non-sync nodes; traditional thread pools remain the default
@@ -38,7 +37,6 @@ Simplify multi-threaded task orchestration — declare dependencies, and the fra
 | Module | Description |
 |---|---|
 | `dag-flow-core` | Core framework: DAG builder, runner, command API, thread pools |
-| `dag-flow-hystrix` | Netflix Hystrix extension |
 | `dag-flow-resilience4j` | Resilience4j extension (CircuitBreaker, Retry, Bulkhead, RateLimiter, TimeLimiter) |
 | `dag-flow-spring-boot-starter` | Spring Boot 4 auto-configuration starter |
 
@@ -55,9 +53,6 @@ dependencies {
 
     // Spring Boot Starter (optional — auto-configures dag-flow in Spring Boot apps)
     implementation 'com.lesofn:dag-flow-spring-boot-starter:1.0-SNAPSHOT'
-
-    // Hystrix extension (optional)
-    implementation 'com.lesofn:dag-flow-hystrix:1.0-SNAPSHOT'
 
     // Resilience4j extension (optional)
     implementation 'com.lesofn:dag-flow-resilience4j:1.0-SNAPSHOT'
@@ -136,7 +131,6 @@ DagFlowCommand<C, R>                  // Base: R run(C context)
         └── ConsumerCommand            // Lambda Consumer<C> wrapper
 
 Extensions (SyncCommand-based):
-├── HystrixCommandWrapper              // dag-flow-hystrix: Netflix Hystrix adapter
 └── Resilience4jCommand                // dag-flow-resilience4j: Resilience4j decorator wrapper
 ```
 
@@ -267,22 +261,6 @@ public class CalcDiscount implements CalcCommand<OrderContext, BigDecimal> {
 new JobBuilder<OrderContext>()
         .node(CalcDiscount.class)      // auto-resolves dependency on FetchOrder
         .run(context);
-```
-
-### Hystrix Integration
-
-Use `dag-flow-hystrix` module to wrap existing `HystrixCommand` implementations:
-
-```java
-// Add dependency: implementation 'com.lesofn:dag-flow-hystrix:1.0-SNAPSHOT'
-
-JobRunner<MyContext> runner = new HystrixJobBuilder<MyContext>()
-        .addHystrixNode(MyHystrixCommand.class)
-        .run(context);
-
-String result = runner.getResult("myHystrixCommand");
-// Or use the type-safe helper:
-String result = HystrixJobBuilder.getHystrixResult(runner, MyHystrixCommand.class);
 ```
 
 ### Resilience4j Integration
@@ -438,10 +416,6 @@ dag-flow/
 │       ├── model/                           # DagNode, DagNodeCheck, DagNodeFactory
 │       ├── tracing/                         # OpenTelemetry tracing (DagFlowTracing)
 │       └── spring/                          # Optional Spring integration
-├── dag-flow-hystrix/                        # Hystrix extension module
-│   └── src/main/java/com/lesofn/dagflow/hystrix/
-│       ├── HystrixCommandWrapper.java       # HystrixCommand → SyncCommand adapter
-│       └── HystrixJobBuilder.java           # Builder with addHystrixNode()
 ├── dag-flow-resilience4j/                   # Resilience4j extension module
 │   └── src/main/java/com/lesofn/dagflow/resilience4j/
 │       ├── Resilience4jCommand.java         # Resilience4j decorator wrapper
@@ -482,7 +456,6 @@ Run benchmarks yourself:
 ./gradlew build                                 # Build all modules
 ./gradlew test                                  # Run all tests (Spock + JUnit Platform)
 ./gradlew :dag-flow-core:test                  # Run core tests only
-./gradlew :dag-flow-hystrix:test               # Run Hystrix tests only
 ./gradlew :dag-flow-resilience4j:test          # Run Resilience4j tests only
 ./gradlew :dag-flow-spring-boot-starter:test   # Run Spring Boot Starter tests only
 ./gradlew :dag-flow-core:benchmark             # Run performance benchmarks

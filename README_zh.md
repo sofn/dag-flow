@@ -25,7 +25,6 @@
 - **自动命名** — `node(Class)` 自动生成名称（`fetchOrder#0`、`fetchOrder#1`、...）；`node(Function)` 使用 `node#0`、`node#1`、...
 - **Lambda 支持** — `node()` 接受 `Function<C, R>` 或 `Consumer<C>`，轻量级节点无需建类
 - **可扩展架构** — `JobBuilder` 支持继承扩展，方便接入第三方容错框架
-- **Hystrix 集成** — `dag-flow-hystrix` 模块将 Netflix `HystrixCommand` 包装为 DAG 节点
 - **Resilience4j 集成** — `dag-flow-resilience4j` 模块提供熔断器、重试、隔离仓、限流器、超时控制等能力
 - **Spring Boot Starter** — `dag-flow-spring-boot-starter` 自动配置 dag-flow 引擎，`dependSpringBean()` 开箱即用
 - **虚拟线程** — `useVirtualThreads()` 启用 Java 21 虚拟线程，所有非 SyncCommand 节点在虚拟线程上执行；传统线程池作为默认模式保留
@@ -38,7 +37,6 @@
 | 模块 | 说明 |
 |---|---|
 | `dag-flow-core` | 核心框架：DAG 构建器、运行器、命令 API、线程池 |
-| `dag-flow-hystrix` | Netflix Hystrix 扩展 |
 | `dag-flow-resilience4j` | Resilience4j 扩展（熔断器、重试、隔离仓、限流器、超时控制） |
 | `dag-flow-spring-boot-starter` | Spring Boot 4 自动配置 Starter |
 
@@ -55,9 +53,6 @@ dependencies {
 
     // Spring Boot Starter（可选 — 在 Spring Boot 应用中自动配置 dag-flow）
     implementation 'com.lesofn:dag-flow-spring-boot-starter:1.0-SNAPSHOT'
-
-    // Hystrix 扩展（可选）
-    implementation 'com.lesofn:dag-flow-hystrix:1.0-SNAPSHOT'
 
     // Resilience4j 扩展（可选）
     implementation 'com.lesofn:dag-flow-resilience4j:1.0-SNAPSHOT'
@@ -136,7 +131,6 @@ DagFlowCommand<C, R>                  // 基础接口: R run(C context)
         └── ConsumerCommand            // Lambda Consumer<C> 包装
 
 扩展模块（基于 SyncCommand）：
-├── HystrixCommandWrapper              // dag-flow-hystrix: Netflix Hystrix 适配器
 └── Resilience4jCommand                // dag-flow-resilience4j: Resilience4j 装饰器包装
 ```
 
@@ -267,22 +261,6 @@ public class CalcDiscount implements CalcCommand<OrderContext, BigDecimal> {
 new JobBuilder<OrderContext>()
         .node(CalcDiscount.class)      // 自动解析对 FetchOrder 的依赖
         .run(context);
-```
-
-### Hystrix 集成
-
-使用 `dag-flow-hystrix` 模块包装现有的 `HystrixCommand` 实现：
-
-```java
-// 添加依赖: implementation 'com.lesofn:dag-flow-hystrix:1.0-SNAPSHOT'
-
-JobRunner<MyContext> runner = new HystrixJobBuilder<MyContext>()
-        .addHystrixNode(MyHystrixCommand.class)
-        .run(context);
-
-String result = runner.getResult("myHystrixCommand");
-// 或使用类型安全的辅助方法：
-String result = HystrixJobBuilder.getHystrixResult(runner, MyHystrixCommand.class);
 ```
 
 ### Resilience4j 集成
@@ -438,10 +416,6 @@ dag-flow/
 │       ├── model/                           # DagNode, DagNodeCheck, DagNodeFactory
 │       ├── tracing/                         # OpenTelemetry 链路追踪 (DagFlowTracing)
 │       └── spring/                          # 可选的 Spring 集成
-├── dag-flow-hystrix/                        # Hystrix 扩展模块
-│   └── src/main/java/com/lesofn/dagflow/hystrix/
-│       ├── HystrixCommandWrapper.java       # HystrixCommand → SyncCommand 适配器
-│       └── HystrixJobBuilder.java           # 提供 addHystrixNode() 的构建器
 ├── dag-flow-resilience4j/                   # Resilience4j 扩展模块
 │   └── src/main/java/com/lesofn/dagflow/resilience4j/
 │       ├── Resilience4jCommand.java         # Resilience4j 装饰器包装
@@ -482,7 +456,6 @@ dag-flow/
 ./gradlew build                                 # 构建所有模块
 ./gradlew test                                  # 运行所有测试（Spock + JUnit Platform）
 ./gradlew :dag-flow-core:test                  # 仅运行核心模块测试
-./gradlew :dag-flow-hystrix:test               # 仅运行 Hystrix 测试
 ./gradlew :dag-flow-resilience4j:test          # 仅运行 Resilience4j 测试
 ./gradlew :dag-flow-spring-boot-starter:test   # 仅运行 Spring Boot Starter 测试
 ./gradlew :dag-flow-core:benchmark             # 运行性能基准测试
