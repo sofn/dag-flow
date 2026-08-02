@@ -1,0 +1,12 @@
+#!/bin/sh
+#
+# commit-msg hook: reject commit messages that contain Devin-generated signatures.
+# To enable: git config core.hooksPath .githooks
+#
+COMMIT_MSG_FILE="$1"
+
+if grep -qE 'Generated with \[Devin\]|Co-Authored-By: Devin' "$COMMIT_MSG_FILE"; then
+    echo "ERROR: Commit message contains Devin-generated signatures." >&2
+    echo "Please remove 'Generated with [Devin]' and 'Co-Authored-By: Devin' lines." >&2
+    exit 1
+fi

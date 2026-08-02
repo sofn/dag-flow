@@ -32,6 +32,16 @@ DAG-based multi-threaded parallel computation framework in Java. Simplifies deve
 Jacoco coverage reports are generated under `build/reports/jacoco/test/` for each module.
 Recent coverage: `dag-flow-core` ~87% instructions / 78% branches, `dag-flow-resilience4j` 100%, `dag-flow-spring-boot-starter` 100%.
 
+## Git Hooks
+
+A `commit-msg` hook is provided under `.githooks/commit-msg` to reject commit messages containing Devin-generated signatures (`Generated with [Devin]` or `Co-Authored-By: Devin`).
+
+Enable it with:
+
+```bash
+git config core.hooksPath .githooks
+```
+
 ## Architecture
 
 ### Core Module (`dag-flow-core`)
