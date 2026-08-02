@@ -63,6 +63,13 @@ class ErrorResultSpec extends Specification {
         runner.getResult(NullJob.class) == null
     }
 
+    static class UnregisteredJob implements AsyncCommand<SimpleContext, String> {
+        @Override
+        String run(SimpleContext context) {
+            return "unregistered"
+        }
+    }
+
     def "tryGetResult returns empty for unregistered node"() {
         given:
         def ctx = new SimpleContext(name: "test")
@@ -74,6 +81,17 @@ class ErrorResultSpec extends Specification {
         !runner.tryGetResult("missing").isPresent()
     }
 
+    def "tryGetResult by class returns empty for unregistered node"() {
+        given:
+        def ctx = new SimpleContext(name: "test")
+        def runner = new JobBuilder<SimpleContext>()
+                .node("ok", { c -> "ok" } as Function)
+                .run(ctx)
+
+        expect:
+        !runner.tryGetResult(UnregisteredJob).isPresent()
+    }
+
     def "getResultOrDefault returns default for unregistered node"() {
         given:
         def ctx = new SimpleContext(name: "test")
@@ -83,6 +101,17 @@ class ErrorResultSpec extends Specification {
 
         expect:
         runner.getResultOrDefault("missing", "fallback") == "fallback"
+    }
+
+    def "getResultOrDefault by class returns default for unregistered node"() {
+        given:
+        def ctx = new SimpleContext(name: "test")
+        def runner = new JobBuilder<SimpleContext>()
+                .node("ok", { c -> "ok" } as Function)
+                .run(ctx)
+
+        expect:
+        runner.getResultOrDefault(UnregisteredJob, "fallback") == "fallback"
     }
 
     def "context getResult by name returns actual dependency value"() {
