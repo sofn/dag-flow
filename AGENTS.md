@@ -5,9 +5,10 @@ DAG-based multi-threaded parallel computation framework in Java. Simplifies deve
 ## Project Info
 
 - **Language:** Java 21
-- **Build:** Gradle 8.10.2 (wrapper), multi-module project
+- **Build:** Gradle 9.5.1 (wrapper), Kotlin DSL, multi-module project
 - **Group:** `com.lesofn`
 - **Package:** `com.lesofn.dagflow`
+- **Shared configuration:** root `build.gradle.kts` via `subprojects { ... }`
 
 ## Modules
 
@@ -15,7 +16,7 @@ DAG-based multi-threaded parallel computation framework in Java. Simplifies deve
 |---|---|---|
 | `dag-flow-core` | Core DAG framework: API, builder, runner, executor | commons-lang3, commons-collections4, guava, jool, slf4j |
 | `dag-flow-resilience4j` | Resilience4j extension (circuit breaker, retry, bulkhead, rate limiter, time limiter) | dag-flow-core, resilience4j-* |
-| `dag-flow-spring-boot-starter` | Spring Boot 4 auto-configuration starter | dag-flow-core, spring-boot-autoconfigure 4.0.3 |
+| `dag-flow-spring-boot-starter` | Spring Boot 4 auto-configuration starter | dag-flow-core, spring-boot-autoconfigure 4.0.7 |
 
 ## Build & Test Commands
 
@@ -27,6 +28,9 @@ DAG-based multi-threaded parallel computation framework in Java. Simplifies deve
 ./gradlew :dag-flow-spring-boot-starter:test  # Run spring boot starter tests only
 ./gradlew clean build              # Clean build
 ```
+
+Jacoco coverage reports are generated under `build/reports/jacoco/test/` for each module.
+Recent coverage: `dag-flow-core` ~87% instructions / 78% branches, `dag-flow-resilience4j` 100%, `dag-flow-spring-boot-starter` 100%.
 
 ## Architecture
 
@@ -47,25 +51,37 @@ DAG-based multi-threaded parallel computation framework in Java. Simplifies deve
 ### Spring Boot Starter Module (`dag-flow-spring-boot-starter`)
 
 - `DagFlowAutoConfiguration` — Auto-registers `SpringContextHolder` bean, enabling `dependSpringBean()` out of the box
-- `DagFlowProperties` — Configuration properties (`dagflow.enabled`)
-- Uses Spring Boot 4.0.3 (Spring Framework 7.0.5) auto-configuration mechanism
+- `DagFlowProperties` — Configuration properties (`dagflow.enabled`, `dagflow.tracing-enabled`)
+- Uses Spring Boot 4.0.7 (Spring Framework 7.0.8) auto-configuration mechanism
 
 ## Key Dependencies
 
 - **Core:** `commons-lang3`, `commons-collections4`, `guava`, `jool`, `slf4j-api`
 - **Core (optional):** `spring-context` (compileOnly)
 - **Resilience4j:** `resilience4j-circuitbreaker`, `resilience4j-timelimiter`, `resilience4j-ratelimiter`, `resilience4j-bulkhead`, `resilience4j-retry`
-- **Spring Boot Starter:** `spring-boot-autoconfigure` 4.0.3
-- **All:** `lombok` (compileOnly), Spock + Groovy + Log4j2 (test)
+- **Spring Boot Starter:** `spring-boot-autoconfigure` 4.0.7
+- **All:** `lombok` 1.18.46 (compileOnly), Spock 2.3 + Groovy 4 + Log4j2 2.25.4 (test)
 
 ## Test Structure
 
 ### Core Tests (`dag-flow-core/src/test/`)
 - `BasicDagSpec` — Basic DAG chain, dependNode, lambda, builder reuse (5 tests)
 - `BatchDagSpec` — Batch command tests (2 tests)
+- `BatchCommandApiSpec` — BatchCommand executor and hierarchy tests
+- `BatchCommandDefaultRunSpec` — Default `BatchCommand#run(context)` exception test
+- `BatchStrategySpec` — Batch command strategy tests
 - `DagNodeCheckSpec` — Cycle detection unit tests (9 tests)
 - `DagScenarioSpec` — Comprehensive scenario tests (33 tests)
 - `ErrorHandlingSpec` — Error propagation tests (2 tests)
+- `ErrorResultSpec` — `getResult` / `tryGetResult` / `getResultOrDefault` strictness tests
+- `ExecutorSpec` — `DagFlowExecutor` / `DagFlowDefaultExecutor` tests
+- `ExecutorIsolationSpec` — Thread-pool isolation tests
+- `NodeAutoNamingSpec` — Auto node-name tests
+- `SpringBeanDagSpec` — `dependSpringBean()` / `createBySpringBean()` integration test
+- `SpringContextHolderSpec` — `SpringContextHolder` state and property tests
+- `TimeoutSpec` — Timeout tests
+- `TracingSpec` — OpenTelemetry tracing tests
+- `VirtualThreadSpec` — Virtual thread executor tests
 - Test fixtures: `test1/`, `test2/`, `testerror/`
 
 ### Resilience4j Tests (`dag-flow-resilience4j/src/test/`)
@@ -74,4 +90,5 @@ DAG-based multi-threaded parallel computation framework in Java. Simplifies deve
 ### Spring Boot Starter Tests (`dag-flow-spring-boot-starter/src/test/`)
 - `DagFlowAutoConfigurationSpec` — Auto-configuration unit tests with ApplicationContextRunner (4 tests)
 - `DagFlowPropertiesSpec` — Properties configuration tests (2 tests)
-- `DagFlowSpringIntegrationTest` — Spring Boot integration tests with @SpringBootTest (6 tests)
+- `DagFlowPropertiesBindingSpec` — `DagFlowProperties` setter/binding tests
+- `DagFlowTracingPropertiesSpec` — Tracing properties tests
