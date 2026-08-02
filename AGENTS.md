@@ -16,6 +16,8 @@ DAG-based multi-threaded parallel computation framework in Java. Simplifies deve
 |---|---|---|
 | `dag-flow-core` | Core DAG framework: API, builder, runner, executor | commons-lang3, commons-collections4, guava, jool, slf4j |
 | `dag-flow-resilience4j` | Resilience4j extension (circuit breaker, retry, bulkhead, rate limiter, time limiter) | dag-flow-core, resilience4j-* |
+| `dag-flow-sentinel` | Alibaba Sentinel extension (flow control, degrade, fallback) | dag-flow-core, sentinel-core 1.8.8 |
+| `dag-flow-spring-cloud-circuitbreaker` | Spring Cloud Circuit Breaker abstraction extension | dag-flow-core, spring-cloud-commons |
 | `dag-flow-spring-boot-starter` | Spring Boot 4 auto-configuration starter | dag-flow-core, spring-boot-autoconfigure 4.0.7 |
 
 ## Build & Test Commands
@@ -25,6 +27,8 @@ DAG-based multi-threaded parallel computation framework in Java. Simplifies deve
 ./gradlew test                     # Run all tests (Spock/JUnit 5)
 ./gradlew :dag-flow-core:test     # Run core tests only
 ./gradlew :dag-flow-resilience4j:test  # Run resilience4j tests only
+./gradlew :dag-flow-sentinel:test  # Run Sentinel tests only
+./gradlew :dag-flow-spring-cloud-circuitbreaker:test  # Run Spring Cloud Circuit Breaker tests only
 ./gradlew :dag-flow-spring-boot-starter:test  # Run spring boot starter tests only
 ./gradlew clean build              # Clean build
 ```
@@ -58,6 +62,16 @@ git config core.hooksPath .githooks
 - `Resilience4jCommand` — Wraps functions with Resilience4j decorators (CircuitBreaker, Retry, Bulkhead, RateLimiter, TimeLimiter)
 - `Resilience4jJobBuilder` — Extends `JobBuilder` with `addResilience4jNode()` method
 
+### Sentinel Module (`dag-flow-sentinel`)
+
+- `SentinelCommand` — Wraps functions with Sentinel `SphU.entry()`; fallback for `BlockException` and business exceptions
+- `SentinelJobBuilder` — Extends `JobBuilder` with `addSentinelNode()` method
+
+### Spring Cloud Circuit Breaker Module (`dag-flow-spring-cloud-circuitbreaker`)
+
+- `SpringCloudCircuitBreakerCommand` — Wraps functions with Spring Cloud `CircuitBreaker`
+- `SpringCloudCircuitBreakerJobBuilder` — Extends `JobBuilder` with `addCircuitBreakerNode()` method
+
 ### Spring Boot Starter Module (`dag-flow-spring-boot-starter`)
 
 - `DagFlowAutoConfiguration` — Auto-registers `SpringContextHolder` bean, enabling `dependSpringBean()` out of the box
@@ -69,6 +83,8 @@ git config core.hooksPath .githooks
 - **Core:** `commons-lang3`, `commons-collections4`, `guava`, `jool`, `slf4j-api`
 - **Core (optional):** `spring-context` (compileOnly)
 - **Resilience4j:** `resilience4j-circuitbreaker`, `resilience4j-timelimiter`, `resilience4j-ratelimiter`, `resilience4j-bulkhead`, `resilience4j-retry`
+- **Sentinel:** `sentinel-core` 1.8.8
+- **Spring Cloud Circuit Breaker:** `spring-cloud-commons` 4.3.3 (compile-only), test with `spring-cloud-starter-circuitbreaker-resilience4j` 3.3.3
 - **Spring Boot Starter:** `spring-boot-autoconfigure` 4.0.7
 - **All:** `lombok` 1.18.46 (compileOnly), Spock 2.3 + Groovy 4 + Log4j2 2.25.4 (test)
 
@@ -101,6 +117,13 @@ git config core.hooksPath .githooks
 
 ### Resilience4j Tests (`dag-flow-resilience4j/src/test/`)
 - `Resilience4jDagSpec` — Resilience4j integration tests (10 tests)
+- `Resilience4jTracingSpec` — OpenTelemetry tracing integration tests
+
+### Sentinel Tests (`dag-flow-sentinel/src/test/`)
+- `SentinelDagSpec` — Sentinel flow control, fallback, and DAG integration tests (6 tests)
+
+### Spring Cloud Circuit Breaker Tests (`dag-flow-spring-cloud-circuitbreaker/src/test/`)
+- `SpringCloudCircuitBreakerDagSpec` — Circuit breaker open, fallback, and DAG integration tests (6 tests)
 
 ### Spring Boot Starter Tests (`dag-flow-spring-boot-starter/src/test/`)
 - `DagFlowAutoConfigurationSpec` — Auto-configuration unit tests with ApplicationContextRunner (4 tests)

@@ -26,6 +26,8 @@ Simplify multi-threaded task orchestration — declare dependencies, and the fra
 - **Lambda support** — `node()` accepts `Function<C, R>` or `Consumer<C>` for lightweight nodes
 - **Extensible architecture** — `JobBuilder` is designed for extension; create custom builders for third-party integrations
 - **Resilience4j integration** — `dag-flow-resilience4j` module provides CircuitBreaker, Retry, Bulkhead, RateLimiter, TimeLimiter support
+- **Alibaba Sentinel integration** — `dag-flow-sentinel` module provides flow control, degrade, and fallback support via Sentinel `SphU.entry()`
+- **Spring Cloud Circuit Breaker integration** — `dag-flow-spring-cloud-circuitbreaker` module wraps nodes with Spring Cloud `CircuitBreaker` abstraction
 - **Spring Boot Starter** — `dag-flow-spring-boot-starter` auto-configures dag-flow engine; `dependSpringBean()` works out of the box
 - **Virtual threads** — `useVirtualThreads()` enables Java 21 virtual threads for all non-sync nodes; traditional thread pools remain the default
 - **Smart thread pools** — I/O pool (2x–8x cores) and CPU pool (cores+1) with `CallerRunsPolicy`
@@ -43,6 +45,8 @@ Simplify multi-threaded task orchestration — declare dependencies, and the fra
 |---|---|
 | `dag-flow-core` | Core framework: DAG builder, runner, command API, thread pools |
 | `dag-flow-resilience4j` | Resilience4j extension (CircuitBreaker, Retry, Bulkhead, RateLimiter, TimeLimiter) |
+| `dag-flow-sentinel` | Alibaba Sentinel extension (flow control, degrade, fallback) |
+| `dag-flow-spring-cloud-circuitbreaker` | Spring Cloud Circuit Breaker abstraction extension |
 | `dag-flow-spring-boot-starter` | Spring Boot 4 auto-configuration starter |
 
 ## Quick Start
@@ -61,6 +65,12 @@ dependencies {
 
     // Resilience4j extension (optional)
     implementation 'com.lesofn:dag-flow-resilience4j:1.0-SNAPSHOT'
+
+    // Alibaba Sentinel extension (optional)
+    implementation 'com.lesofn:dag-flow-sentinel:1.0-SNAPSHOT'
+
+    // Spring Cloud Circuit Breaker extension (optional)
+    implementation 'com.lesofn:dag-flow-spring-cloud-circuitbreaker:1.0-SNAPSHOT'
 }
 ```
 
@@ -136,7 +146,9 @@ DagFlowCommand<C, R>                  // Base: R run(C context)
 └── BatchCommand<C, P, R>              // Fan-out per param → Map<P, R> (ALL/ANY/atLeast)
 
 Extensions (SyncCommand-based):
-└── Resilience4jCommand                // dag-flow-resilience4j: Resilience4j decorator wrapper
+├── Resilience4jCommand                // dag-flow-resilience4j: Resilience4j decorator wrapper
+├── SentinelCommand                    // dag-flow-sentinel: Sentinel resource wrapper
+└── SpringCloudCircuitBreakerCommand     // dag-flow-spring-cloud-circuitbreaker: Spring Cloud Circuit Breaker wrapper
 ```
 
 ### Core Components
@@ -336,6 +348,58 @@ JobRunner<MyContext> runner = new Resilience4jJobBuilder<MyContext>()
 ```
 
 Supported decorators: `CircuitBreaker`, `Retry`, `Bulkhead`, `RateLimiter`, `TimeLimiter` — can be combined freely.
+
+### Alibaba Sentinel Integration
+
+Use `dag-flow-sentinel` to protect DAG nodes with Sentinel rules (flow control, degrade, hot-param, etc.):
+
+```java
+// Add dependency: implementation 'com.lesofn:dag-flow-sentinel:1.0-SNAPSHOT'
+
+import com.alibaba.csp.sentinel.slots.block.RuleConstant;
+import com.alibaba.csp.sentinel.slots.block.flow.FlowRule;
+import com.alibaba.csp.sentinel.slots.block.flow.FlowRuleManager;
+
+FlowRule rule = new FlowRule();
+rule.setResource("myResource");
+rule.setGrade(RuleConstant.FLOW_GRADE_QPS);
+rule.setCount(100);   // 100 QPS limit
+FlowRuleManager.loadRules(Collections.singletonList(rule));
+
+SentinelCommand<MyContext, String> command =
+        new SentinelCommand<>("myResource", ctx -> callRemoteService(ctx))
+                .withFallback((ctx, cause) -> "fallback");
+
+JobRunner<MyContext> runner = new SentinelJobBuilder<MyContext>()
+        .addSentinelNode("protectedCall", command)
+        .node(DownstreamJob.class).depend("protectedCall")
+        .run(context);
+```
+
+The fallback is invoked when Sentinel blocks the call (`BlockException`) or the business function fails.
+
+### Spring Cloud Circuit Breaker Integration
+
+Use `dag-flow-spring-cloud-circuitbreaker` to wrap nodes with any Spring Cloud Circuit Breaker implementation (e.g. Resilience4j):
+
+```java
+// Add dependency: implementation 'com.lesofn:dag-flow-spring-cloud-circuitbreaker:1.0-SNAPSHOT'
+
+CircuitBreakerFactory<?, ?> factory = ...; // injected or created manually
+CircuitBreaker cb = factory.create("myService");
+
+SpringCloudCircuitBreakerCommand<MyContext, String> command =
+        new SpringCloudCircuitBreakerCommand<>(ctx -> callRemoteService(ctx))
+                .withCircuitBreaker(cb)
+                .withFallback(cause -> "fallback");
+
+JobRunner<MyContext> runner = new SpringCloudCircuitBreakerJobBuilder<MyContext>()
+        .addCircuitBreakerNode("protectedCall", command)
+        .node(DownstreamJob.class).depend("protectedCall")
+        .run(context);
+```
+
+Works with any `org.springframework.cloud.client.circuitbreaker.CircuitBreaker` implementation.
 
 ### Spring Boot Starter
 
@@ -675,6 +739,14 @@ dag-flow/
 │   └── src/main/java/com/lesofn/dagflow/resilience4j/
 │       ├── Resilience4jCommand.java         # Resilience4j decorator wrapper
 │       └── Resilience4jJobBuilder.java      # Builder with addResilience4jNode()
+├── dag-flow-sentinel/                       # Alibaba Sentinel extension module
+│   └── src/main/java/com/lesofn/dagflow/sentinel/
+│       ├── SentinelCommand.java             # Sentinel resource wrapper
+│       └── SentinelJobBuilder.java          # Builder with addSentinelNode()
+├── dag-flow-spring-cloud-circuitbreaker/    # Spring Cloud Circuit Breaker extension module
+│   └── src/main/java/com/lesofn/dagflow/springcloud/circuitbreaker/
+│       ├── SpringCloudCircuitBreakerCommand.java   # Circuit breaker wrapper
+│       └── SpringCloudCircuitBreakerJobBuilder.java # Builder with addCircuitBreakerNode()
 └── dag-flow-spring-boot-starter/            # Spring Boot 4 auto-configuration starter
     └── src/main/java/com/lesofn/dagflow/spring/boot/
         ├── autoconfigure/
@@ -716,6 +788,8 @@ Run benchmarks yourself:
 ./gradlew test                                  # Run all tests (Spock + JUnit Platform)
 ./gradlew :dag-flow-core:test                  # Run core tests only
 ./gradlew :dag-flow-resilience4j:test          # Run Resilience4j tests only
+./gradlew :dag-flow-sentinel:test             # Run Sentinel tests only
+./gradlew :dag-flow-spring-cloud-circuitbreaker:test  # Run Spring Cloud Circuit Breaker tests only
 ./gradlew :dag-flow-spring-boot-starter:test   # Run Spring Boot Starter tests only
 ./gradlew :dag-flow-core:benchmark             # Run performance benchmarks
 ./gradlew clean build                           # Clean build

@@ -26,6 +26,8 @@
 - **Lambda 支持** — `node()` 接受 `Function<C, R>` 或 `Consumer<C>`，轻量级节点无需建类
 - **可扩展架构** — `JobBuilder` 支持继承扩展，方便接入第三方容错框架
 - **Resilience4j 集成** — `dag-flow-resilience4j` 模块提供熔断器、重试、隔离仓、限流器、超时控制等能力
+- **Alibaba Sentinel 集成** — `dag-flow-sentinel` 模块基于 Sentinel `SphU.entry()` 提供流控、降级和容错回退能力
+- **Spring Cloud Circuit Breaker 集成** — `dag-flow-spring-cloud-circuitbreaker` 模块包装 Spring Cloud `CircuitBreaker` 抽象
 - **Spring Boot Starter** — `dag-flow-spring-boot-starter` 自动配置 dag-flow 引擎，`dependSpringBean()` 开箱即用
 - **虚拟线程** — `useVirtualThreads()` 启用 Java 21 虚拟线程，所有非 SyncCommand 节点在虚拟线程上执行；传统线程池作为默认模式保留
 - **智能线程池** — I/O 池（2x–8x 核心数）和 CPU 池（核心数+1），拒绝策略为 `CallerRunsPolicy`
@@ -39,6 +41,8 @@
 |---|---|
 | `dag-flow-core` | 核心框架：DAG 构建器、运行器、命令 API、线程池 |
 | `dag-flow-resilience4j` | Resilience4j 扩展（熔断器、重试、隔离仓、限流器、超时控制） |
+| `dag-flow-sentinel` | Alibaba Sentinel 扩展（流控、降级、容错回退） |
+| `dag-flow-spring-cloud-circuitbreaker` | Spring Cloud Circuit Breaker 抽象扩展 |
 | `dag-flow-spring-boot-starter` | Spring Boot 4 自动配置 Starter |
 
 ## 快速开始
@@ -57,6 +61,12 @@ dependencies {
 
     // Resilience4j 扩展（可选）
     implementation 'com.lesofn:dag-flow-resilience4j:1.0-SNAPSHOT'
+
+    // Alibaba Sentinel 扩展（可选）
+    implementation 'com.lesofn:dag-flow-sentinel:1.0-SNAPSHOT'
+
+    // Spring Cloud Circuit Breaker 扩展（可选）
+    implementation 'com.lesofn:dag-flow-spring-cloud-circuitbreaker:1.0-SNAPSHOT'
 }
 ```
 
@@ -132,7 +142,9 @@ DagFlowCommand<C, R>                  // 基础接口: R run(C context)
 └── BatchCommand<C, P, R>              // 按参数扇出 → Map<P, R>（ALL/ANY/atLeast）
 
 扩展模块（基于 SyncCommand）：
-└── Resilience4jCommand                // dag-flow-resilience4j: Resilience4j 装饰器包装
+├── Resilience4jCommand                // dag-flow-resilience4j: Resilience4j 装饰器包装
+├── SentinelCommand                    // dag-flow-sentinel: Sentinel 资源包装
+└── SpringCloudCircuitBreakerCommand     // dag-flow-spring-cloud-circuitbreaker: Spring Cloud Circuit Breaker 包装
 ```
 
 ### 核心组件
@@ -332,6 +344,58 @@ JobRunner<MyContext> runner = new Resilience4jJobBuilder<MyContext>()
 ```
 
 支持的装饰器：`CircuitBreaker`（熔断器）、`Retry`（重试）、`Bulkhead`（隔离仓）、`RateLimiter`（限流器）、`TimeLimiter`（超时控制）— 可自由组合。
+
+### Alibaba Sentinel 集成
+
+使用 `dag-flow-sentinel` 模块通过 Sentinel 规则保护 DAG 节点（流控、降级、热点参数等）：
+
+```java
+// 添加依赖: implementation 'com.lesofn:dag-flow-sentinel:1.0-SNAPSHOT'
+
+import com.alibaba.csp.sentinel.slots.block.RuleConstant;
+import com.alibaba.csp.sentinel.slots.block.flow.FlowRule;
+import com.alibaba.csp.sentinel.slots.block.flow.FlowRuleManager;
+
+FlowRule rule = new FlowRule();
+rule.setResource("myResource");
+rule.setGrade(RuleConstant.FLOW_GRADE_QPS);
+rule.setCount(100);   // 100 QPS 限流
+FlowRuleManager.loadRules(Collections.singletonList(rule));
+
+SentinelCommand<MyContext, String> command =
+        new SentinelCommand<>("myResource", ctx -> callRemoteService(ctx))
+                .withFallback((ctx, cause) -> "fallback");
+
+JobRunner<MyContext> runner = new SentinelJobBuilder<MyContext>()
+        .addSentinelNode("protectedCall", command)
+        .node(DownstreamJob.class).depend("protectedCall")
+        .run(context);
+```
+
+当 Sentinel 拦截调用（`BlockException`）或业务函数失败时，会调用 fallback。
+
+### Spring Cloud Circuit Breaker 集成
+
+使用 `dag-flow-spring-cloud-circuitbreaker` 模块包装任意 Spring Cloud Circuit Breaker 实现（例如 Resilience4j）：
+
+```java
+// 添加依赖: implementation 'com.lesofn:dag-flow-spring-cloud-circuitbreaker:1.0-SNAPSHOT'
+
+CircuitBreakerFactory<?, ?> factory = ...; // 注入或手动创建
+CircuitBreaker cb = factory.create("myService");
+
+SpringCloudCircuitBreakerCommand<MyContext, String> command =
+        new SpringCloudCircuitBreakerCommand<>(ctx -> callRemoteService(ctx))
+                .withCircuitBreaker(cb)
+                .withFallback(cause -> "fallback");
+
+JobRunner<MyContext> runner = new SpringCloudCircuitBreakerJobBuilder<MyContext>()
+        .addCircuitBreakerNode("protectedCall", command)
+        .node(DownstreamJob.class).depend("protectedCall")
+        .run(context);
+```
+
+兼容任何 `org.springframework.cloud.client.circuitbreaker.CircuitBreaker` 实现。
 
 ### Spring Boot Starter
 
@@ -544,6 +608,14 @@ dag-flow/
 │   └── src/main/java/com/lesofn/dagflow/resilience4j/
 │       ├── Resilience4jCommand.java         # Resilience4j 装饰器包装
 │       └── Resilience4jJobBuilder.java      # 提供 addResilience4jNode() 的构建器
+├── dag-flow-sentinel/                       # Alibaba Sentinel 扩展模块
+│   └── src/main/java/com/lesofn/dagflow/sentinel/
+│       ├── SentinelCommand.java             # Sentinel 资源包装
+│       └── SentinelJobBuilder.java        # 提供 addSentinelNode() 的构建器
+├── dag-flow-spring-cloud-circuitbreaker/    # Spring Cloud Circuit Breaker 扩展模块
+│   └── src/main/java/com/lesofn/dagflow/springcloud/circuitbreaker/
+│       ├── SpringCloudCircuitBreakerCommand.java   # 熔断器包装
+│       └── SpringCloudCircuitBreakerJobBuilder.java # 提供 addCircuitBreakerNode() 的构建器
 └── dag-flow-spring-boot-starter/            # Spring Boot 4 自动配置 Starter
     └── src/main/java/com/lesofn/dagflow/spring/boot/
         ├── autoconfigure/
@@ -585,6 +657,8 @@ dag-flow/
 ./gradlew test                                  # 运行所有测试（Spock + JUnit Platform）
 ./gradlew :dag-flow-core:test                  # 仅运行核心模块测试
 ./gradlew :dag-flow-resilience4j:test          # 仅运行 Resilience4j 测试
+./gradlew :dag-flow-sentinel:test             # 仅运行 Sentinel 测试
+./gradlew :dag-flow-spring-cloud-circuitbreaker:test  # 仅运行 Spring Cloud Circuit Breaker 测试
 ./gradlew :dag-flow-spring-boot-starter:test   # 仅运行 Spring Boot Starter 测试
 ./gradlew :dag-flow-core:benchmark             # 运行性能基准测试
 ./gradlew clean build                           # 清理后构建
