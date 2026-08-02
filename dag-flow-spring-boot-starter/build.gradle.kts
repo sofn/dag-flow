@@ -1,7 +1,3 @@
-plugins {
-    id("dagflow.common")
-}
-
 dependencies {
     implementation(project(":dag-flow-core"))
     implementation("org.springframework.boot:spring-boot-autoconfigure:4.0.7")
