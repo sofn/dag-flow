@@ -125,10 +125,10 @@ FetchOrder   FetchUser      ← 并行执行（无相互依赖）
 DagFlowCommand<C, R>                  // 基础接口: R run(C context)
 ├── SyncCommand<C, R>                  // 在调用线程执行
 ├── AsyncCommand<C, R>                 // 在 I/O 线程池执行
-│   └── BatchCommand<C, P, R>          // 按参数扇出 → Map<P, R>（ALL/ANY/atLeast）
-└── CalcCommand<C, R>                  // 在 CPU 线程池执行
-        ├── FunctionCommand            // Lambda Function<C, R> 包装
-        └── ConsumerCommand            // Lambda Consumer<C> 包装
+├── CalcCommand<C, R>                  // 在 CPU 线程池执行
+│   ├── FunctionCommand                // Lambda Function<C, R> 包装
+│   └── ConsumerCommand                // Lambda Consumer<C> 包装
+└── BatchCommand<C, P, R>              // 按参数扇出 → Map<P, R>（ALL/ANY/atLeast）
 
 扩展模块（基于 SyncCommand）：
 └── Resilience4jCommand                // dag-flow-resilience4j: Resilience4j 装饰器包装
@@ -140,7 +140,7 @@ DagFlowCommand<C, R>                  // 基础接口: R run(C context)
 |---|---|
 | `JobBuilder<C>` | 流式 API，用于 DAG 构建和节点注册（支持继承扩展） |
 | `JobRunner<C>` | 基于 `CompletableFuture` 的执行引擎，支持结果获取 |
-| `DagFlowContext` | 抽象 Context — 子类化以承载请求数据和访问上游结果 |
+| `DagFlowContext` | 抽象 Context — 子类化以承载请求数据，并按类或节点名称访问上游结果 |
 | `DagNode` | 运行时节点，包装命令及其 Future 和依赖关系 |
 | `DagNodeCheck` | 基于 DFS 的环路检测，在执行前运行 |
 | `DagFlowDefaultExecutor` | 异步和计算节点的默认线程池配置 |
@@ -176,6 +176,27 @@ Lambda 节点使用 `node` 前缀：`node#0`、`node#1`、...
 ```java
 builder.node("myCustomName", FetchOrder.class);
 ```
+
+### 按名称获取结果
+
+结果可以通过节点类或节点名称获取。自动命名节点使用生成的名称（`fetchOrder#0`、`node#1` 等），显式命名节点使用指定的名称。
+
+```java
+JobRunner<OrderContext> runner = new JobBuilder<OrderContext>()
+        .node("fetchOrder", FetchOrder.class)
+        .node("calcDiscount", CalcDiscount.class).depend("fetchOrder")
+        .run(context);
+
+// 按类获取
+Order order = runner.getResult(FetchOrder.class);
+Order orderFromContext = context.getResult(FetchOrder.class);
+
+// 按名称获取
+Order orderByName = runner.getResult("fetchOrder");
+Order orderByNameFromContext = context.getResult("fetchOrder");
+```
+
+`JobRunner` 和 `DagFlowContext` 都提供了 `getResult(Class)` 和 `getResult(String)`，因此无需类引用即可按名称或自动命名获取节点结果。
 
 ### Lambda 节点
 
@@ -238,6 +259,29 @@ public class FastBatchFetch implements BatchCommand<MyContext, Long, String> {
     public BatchStrategy batchStrategy() {
         return BatchStrategy.ANY;             // 最先完成的结果胜出
         // return BatchStrategy.atLeast(3);   // 等待至少 3 个完成
+    }
+}
+```
+
+#### 批量执行线程池
+
+`BatchCommand` 可以覆盖 `executor()` 方法，让子任务在自定义执行器上运行。返回 `null`（默认）时使用 DAG 的 async 执行器。
+
+```java
+public class BatchFetch implements BatchCommand<MyContext, Long, String> {
+    @Override
+    public Set<Long> batchParam(MyContext context) {
+        return Set.of(1L, 2L, 3L);
+    }
+
+    @Override
+    public String run(MyContext context, Long param) {
+        return fetchById(param);
+    }
+
+    @Override
+    public Executor executor() {
+        return myCustomExecutor;
     }
 }
 ```
@@ -382,6 +426,15 @@ dagflow.tracing-enabled=false
 ```java
 // 在命令类中逐节点覆盖
 public class CustomJob implements AsyncCommand<MyContext, String> {
+    @Override
+    public Executor executor() {
+        return myCustomExecutor;
+    }
+    // ...
+}
+
+// BatchCommand 可以覆盖子任务使用的执行器
+public class CustomBatch implements BatchCommand<MyContext, Long, String> {
     @Override
     public Executor executor() {
         return myCustomExecutor;

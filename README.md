@@ -125,10 +125,10 @@ FetchOrder   FetchUser      ← parallel (no mutual dependency)
 DagFlowCommand<C, R>                  // Base: R run(C context)
 ├── SyncCommand<C, R>                  // Runs on caller thread
 ├── AsyncCommand<C, R>                 // Runs on I/O thread pool
-│   └── BatchCommand<C, P, R>          // Fan-out per param → Map<P, R> (ALL/ANY/atLeast)
-└── CalcCommand<C, R>                  // Runs on CPU thread pool
-        ├── FunctionCommand            // Lambda Function<C, R> wrapper
-        └── ConsumerCommand            // Lambda Consumer<C> wrapper
+├── CalcCommand<C, R>                  // Runs on CPU thread pool
+│   ├── FunctionCommand                // Lambda Function<C, R> wrapper
+│   └── ConsumerCommand                // Lambda Consumer<C> wrapper
+└── BatchCommand<C, P, R>              // Fan-out per param → Map<P, R> (ALL/ANY/atLeast)
 
 Extensions (SyncCommand-based):
 └── Resilience4jCommand                // dag-flow-resilience4j: Resilience4j decorator wrapper
@@ -140,7 +140,7 @@ Extensions (SyncCommand-based):
 |---|---|
 | `JobBuilder<C>` | Fluent API for DAG construction and node registration (extensible) |
 | `JobRunner<C>` | `CompletableFuture`-based execution engine with result retrieval |
-| `DagFlowContext` | Abstract context — subclass to carry request data and access upstream results |
+| `DagFlowContext` | Abstract context — subclass to carry request data and access upstream results by class or node name |
 | `DagNode` | Runtime node wrapping a command with its future and dependencies |
 | `DagNodeCheck` | DFS-based cycle detection, runs before execution |
 | `DagFlowDefaultExecutor` | Default thread pool configuration for async and calc nodes |
@@ -176,6 +176,27 @@ You can also provide an explicit name:
 ```java
 builder.node("myCustomName", FetchOrder.class);
 ```
+
+### Retrieving Results by Name
+
+Results can be fetched by node class or by node name. Auto-named nodes use the generated name (`fetchOrder#0`, `node#1`, etc.), and explicitly named nodes use the provided name.
+
+```java
+JobRunner<OrderContext> runner = new JobBuilder<OrderContext>()
+        .node("fetchOrder", FetchOrder.class)
+        .node("calcDiscount", CalcDiscount.class).depend("fetchOrder")
+        .run(context);
+
+// By class
+Order order = runner.getResult(FetchOrder.class);
+Order orderFromContext = context.getResult(FetchOrder.class);
+
+// By name
+Order orderByName = runner.getResult("fetchOrder");
+Order orderByNameFromContext = context.getResult("fetchOrder");
+```
+
+Both `JobRunner` and `DagFlowContext` provide `getResult(Class)` and `getResult(String)`, so named or auto-named nodes can be retrieved without a class reference.
 
 ### Lambda Nodes
 
@@ -238,6 +259,29 @@ public class FastBatchFetch implements BatchCommand<MyContext, Long, String> {
     public BatchStrategy batchStrategy() {
         return BatchStrategy.ANY;             // first result wins
         // return BatchStrategy.atLeast(3);   // wait for at least 3
+    }
+}
+```
+
+#### Batch Executor
+
+`BatchCommand` can override `executor()` to run sub-tasks on a custom executor. Returning `null` (the default) uses the DAG's async executor.
+
+```java
+public class BatchFetch implements BatchCommand<MyContext, Long, String> {
+    @Override
+    public Set<Long> batchParam(MyContext context) {
+        return Set.of(1L, 2L, 3L);
+    }
+
+    @Override
+    public String run(MyContext context, Long param) {
+        return fetchById(param);
+    }
+
+    @Override
+    public Executor executor() {
+        return myCustomExecutor;
     }
 }
 ```
@@ -382,6 +426,15 @@ Override the default thread pool for specific nodes:
 ```java
 // Per-node override in the command class
 public class CustomJob implements AsyncCommand<MyContext, String> {
+    @Override
+    public Executor executor() {
+        return myCustomExecutor;
+    }
+    // ...
+}
+
+// BatchCommand can override the executor for its sub-tasks
+public class CustomBatch implements BatchCommand<MyContext, Long, String> {
     @Override
     public Executor executor() {
         return myCustomExecutor;
