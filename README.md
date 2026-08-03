@@ -132,6 +132,20 @@ FetchOrder   FetchUser      ← parallel (no mutual dependency)
        BuildResult
 ```
 
+## Examples
+
+Runnable end-to-end examples are in the `dag-flow-examples` module. They cover e-commerce pricing, API orchestration with fallback/timeout, batch processing, Resilience4j/Sentinel/Spring Cloud Circuit Breaker resilience, virtual thread benchmarking, Spring bean integration, and Spring Boot replay.
+
+```bash
+# Run all examples
+./gradlew :dag-flow-examples:run
+
+# Run the Spring Boot replay test
+./gradlew :dag-flow-examples:test
+```
+
+See [dag-flow-examples/README.md](dag-flow-examples/README.md) for a complete list of example classes and individual run commands.
+
 ## Architecture
 
 ### Command Hierarchy

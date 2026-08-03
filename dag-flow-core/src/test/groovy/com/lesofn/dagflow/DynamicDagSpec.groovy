@@ -150,7 +150,8 @@ class DynamicDagSpec extends Specification {
         def runner = dag.run(new Ctx(name: "test"))
 
         then:
-        runner.getResult("simpleCalcCommand") == "default"
+        runner.getResult(SimpleCalcCommand.class) == "default"
+        runner.getResult("simpleCalcCommand#0") == "default"
     }
 
     // Consumer 节点

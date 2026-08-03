@@ -40,11 +40,11 @@ import java.util.stream.Collectors;
  *
  * @author sofn
  */
-public class DynamicDag<C extends DagFlowContext> {
+public class DynamicDag<C extends DagFlowContext> implements AutoCloseable {
 
     private final DagNodeFactory<C> nodeFactory = new DagNodeFactory<>();
 
-    private Executor executorOverride;
+    Executor executorOverride;
 
     /**
      * 添加命令实例节点，同时指定依赖
@@ -71,9 +71,7 @@ public class DynamicDag<C extends DagFlowContext> {
      * @return this
      */
     public DynamicDag<C> addNode(Class<? extends DagFlowCommand<C, ?>> commandClass, String... depends) {
-        String name = DagNodeFactory.getClassNodeName(commandClass);
-        checkNodeNotExists(name);
-        DagNode<C, ?> node = nodeFactory.createByClass(name, commandClass);
+        DagNode<C, ?> node = nodeFactory.createByClassAutoName(commandClass);
         addDependsAndCheckCycle(node, depends);
         return this;
     }
@@ -200,5 +198,19 @@ public class DynamicDag<C extends DagFlowContext> {
      */
     private void removeNode(String name) {
         nodeFactory.removeNode(name);
+    }
+
+    /**
+     * 关闭当前 DynamicDag 拥有的执行器覆盖（例如通过 {@link #useVirtualThreads()} 创建的虚拟线程池）。
+     */
+    @Override
+    public void close() {
+        if (executorOverride instanceof AutoCloseable) {
+            try {
+                ((AutoCloseable) executorOverride).close();
+            } catch (Exception ignored) {
+                // best effort
+            }
+        }
     }
 }

@@ -1,0 +1,71 @@
+plugins {
+    application
+}
+
+dependencies {
+    implementation(project(":dag-flow-core"))
+    implementation(project(":dag-flow-resilience4j"))
+    implementation(project(":dag-flow-sentinel"))
+    implementation(project(":dag-flow-spring-cloud-circuitbreaker"))
+
+    implementation("io.github.resilience4j:resilience4j-circuitbreaker:2.2.0")
+    implementation("io.github.resilience4j:resilience4j-retry:2.2.0")
+    implementation("io.github.resilience4j:resilience4j-timelimiter:2.2.0")
+    implementation("com.alibaba.csp:sentinel-core:1.8.8")
+    implementation("org.springframework:spring-context:7.0.8")
+    implementation("org.springframework.cloud:spring-cloud-commons:4.3.3")
+
+    testImplementation(project(":dag-flow-spring-boot-starter"))
+    testImplementation("org.springframework.boot:spring-boot-starter-test:4.1.0") {
+        exclude(module = "spring-boot-starter-logging")
+    }
+    testImplementation("org.springframework.boot:spring-boot-starter-web:4.1.0") {
+        exclude(module = "spring-boot-starter-logging")
+    }
+}
+
+application {
+    mainClass.set("com.lesofn.dagflow.examples.DagFlowExamplesApplication")
+}
+
+tasks.register<JavaExec>("runEcommerce") {
+    group = "application"
+    description = "Run the e-commerce pricing example"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.lesofn.dagflow.examples.EcommercePricingExample")
+}
+
+tasks.register<JavaExec>("runApi") {
+    group = "application"
+    description = "Run the API orchestration with timeout/fallback example"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.lesofn.dagflow.examples.ApiOrchestrationExample")
+}
+
+tasks.register<JavaExec>("runBatch") {
+    group = "application"
+    description = "Run the batch processing example"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.lesofn.dagflow.examples.BatchProcessingExample")
+}
+
+tasks.register<JavaExec>("runResilience") {
+    group = "application"
+    description = "Run the Resilience4j/Sentinel resilience example"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.lesofn.dagflow.examples.ResilienceExample")
+}
+
+tasks.register<JavaExec>("runVirtualThreads") {
+    group = "application"
+    description = "Run the virtual thread vs platform thread benchmark"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.lesofn.dagflow.examples.VirtualThreadBenchmarkExample")
+}
+
+tasks.register<JavaExec>("runSpring") {
+    group = "application"
+    description = "Run the Spring bean dependency example"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.lesofn.dagflow.examples.SpringBeanExample")
+}

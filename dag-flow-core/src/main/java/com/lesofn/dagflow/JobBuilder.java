@@ -24,7 +24,7 @@ import java.util.stream.Collectors;
  * @author sofn
  * @version 1.0 Created at: 2020-10-29 15:42
  */
-public class JobBuilder<C extends DagFlowContext> {
+public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
 
     protected final DagNodeFactory<C> nodeFactory = new DagNodeFactory<>();
 
@@ -303,6 +303,17 @@ public class JobBuilder<C extends DagFlowContext> {
             effectiveDagTimeout = Duration.ofMillis(this.timeoutMillis);
         }
         return runner.run(context, this.nodeFactory, this.replayEnabled, effectiveDagTimeout);
+    }
+
+    /**
+     * 关闭当前 Builder 拥有的执行器。用户通过 {@link #executor(DagFlowExecutor)} 传入的自定义执行器
+     * 仅会关闭其中由 dag-flow 自行创建的线程池。
+     */
+    @Override
+    public void close() {
+        if (dagFlowExecutor != null) {
+            dagFlowExecutor.close();
+        }
     }
 
 }

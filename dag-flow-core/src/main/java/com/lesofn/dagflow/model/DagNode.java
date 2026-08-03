@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
@@ -164,7 +165,10 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     }
 
     public CompletableFuture<Object> startNode(C context) {
-        if (started && !this.future.isCancelled()) {
+        if (getFuture().isDone()) {
+            return getFuture();
+        }
+        if (started) {
             return getFuture();
         }
         this.started = true;
@@ -265,55 +269,74 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         return null;
     }
 
+    private ScheduledExecutorService getScheduler() {
+        if (dagFlowExecutor != null) {
+            return dagFlowExecutor.scheduler();
+        }
+        return DagFlowDefaultExecutor.SCHEDULER;
+    }
+
     @SuppressWarnings("unchecked")
     private <R> void execute(CompletableFuture<R> future, Supplier<R> supplier, Span span, C context, boolean allowFallback) {
         if (replayCollector != null) {
             replayCollector.onNodeStart(name);
         }
-        Exception lastException = null;
-        int totalAttempts = maxRetries + 1;
-        for (int attempt = 0; attempt < totalAttempts; attempt++) {
-            try {
-                if (attempt > 0) {
-                    log.warn("DagFlow node [{}] retry {}/{}", name, attempt, maxRetries);
-                    if (retryDelay != null && retryDelay.toMillis() > 0) {
-                        Thread.sleep(retryDelay.toMillis());
+        attemptExecute(future, supplier, span, context, allowFallback, 0, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    private <R> void attemptExecute(CompletableFuture<R> future, Supplier<R> supplier, Span span, C context,
+                                     boolean allowFallback, int attempt, Exception lastException) {
+        try {
+            if (attempt > 0) {
+                log.warn("DagFlow node [{}] retry {}/{}", name, attempt, maxRetries);
+            }
+            R result = supplier.get();
+            future.complete(result);
+            DagFlowTracing.endSpanOk(span);
+            if (replayCollector != null) {
+                replayCollector.onNodeEnd(name, true, null);
+            }
+        } catch (Exception e) {
+            final Exception failure = e;
+            if (attempt < maxRetries) {
+                long delayMillis = retryDelay != null ? retryDelay.toMillis() : 0;
+                ScheduledExecutorService scheduler = getScheduler();
+                if (delayMillis > 0 && scheduler != null) {
+                    scheduler.schedule(() -> attemptExecute(future, supplier, span, context, allowFallback, attempt + 1, failure), delayMillis, TimeUnit.MILLISECONDS);
+                } else if (scheduler != null) {
+                    scheduler.schedule(() -> attemptExecute(future, supplier, span, context, allowFallback, attempt + 1, failure), 0, TimeUnit.MILLISECONDS);
+                } else {
+                    attemptExecute(future, supplier, span, context, allowFallback, attempt + 1, failure);
+                }
+                return;
+            }
+
+            // All retries exhausted — try fallback
+            Exception finalException = failure;
+            if (allowFallback && instance != null && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
+                try {
+                    R fallbackResult = ((DagFlowCommand<C, R>) instance).fallback(context, failure);
+                    future.complete(fallbackResult);
+                    log.info("DagFlow node [{}] fallback executed", name);
+                    DagFlowTracing.endSpanOk(span);
+                    if (replayCollector != null) {
+                        replayCollector.onNodeEnd(name, true, null);
                     }
+                    return;
+                } catch (Exception fe) {
+                    log.error("DagFlow node [{}] fallback failed", name, fe);
+                    finalException = fe;
                 }
-                future.complete(supplier.get());
-                DagFlowTracing.endSpanOk(span);
-                if (replayCollector != null) {
-                    replayCollector.onNodeEnd(name, true, null);
-                }
-                return;
-            } catch (Exception e) {
-                lastException = e;
             }
-        }
 
-        // All retries exhausted — try fallback
-        if (allowFallback && instance != null && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
-            try {
-                R fallbackResult = ((DagFlowCommand<C, R>) instance).fallback(context, lastException);
-                future.complete(fallbackResult);
-                log.info("DagFlow node [{}] fallback executed", name);
-                DagFlowTracing.endSpanOk(span);
-                if (replayCollector != null) {
-                    replayCollector.onNodeEnd(name, true, null);
-                }
-                return;
-            } catch (Exception fe) {
-                log.error("DagFlow node [{}] fallback failed", name, fe);
-                lastException = fe;
+            // Failed
+            log.error("DagFlow run error", finalException);
+            future.completeExceptionally(finalException);
+            DagFlowTracing.endSpanError(span, finalException);
+            if (replayCollector != null) {
+                replayCollector.onNodeEnd(name, false, finalException);
             }
-        }
-
-        // Failed
-        log.error("DagFlow run error", lastException);
-        future.completeExceptionally(lastException);
-        DagFlowTracing.endSpanError(span, lastException);
-        if (replayCollector != null) {
-            replayCollector.onNodeEnd(name, false, lastException);
         }
     }
 

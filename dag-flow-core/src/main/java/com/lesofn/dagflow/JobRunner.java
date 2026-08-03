@@ -91,10 +91,13 @@ public class JobRunner<C extends DagFlowContext> {
                             .map(DagNode::getFuture)
                             .toArray(CompletableFuture[]::new);
 
-                    CompletableFuture.allOf(depFutures).exceptionally(e -> {
-                        node.cancel();
-                        return null;
-                    }).thenRun(() -> node.startNode(context));
+                    CompletableFuture.allOf(depFutures).whenComplete((v, e) -> {
+                        if (e != null) {
+                            node.getFuture().completeExceptionally(e);
+                        } else {
+                            node.startNode(context);
+                        }
+                    });
                 }
             }
 

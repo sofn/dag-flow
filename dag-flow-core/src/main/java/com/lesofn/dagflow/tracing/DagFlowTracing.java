@@ -53,6 +53,13 @@ public final class DagFlowTracing {
     }
 
     /**
+     * 返回是否显式将当前 Tracing 设置为 no-op（例如通过 Spring Boot 的 dagflow.tracing-enabled=false）。
+     */
+    public static boolean isTracingDisabled() {
+        return openTelemetry != null && openTelemetry == OpenTelemetry.noop();
+    }
+
+    /**
      * 创建 DAG 执行根 Span
      */
     public static Span startDagSpan(int nodeCount) {

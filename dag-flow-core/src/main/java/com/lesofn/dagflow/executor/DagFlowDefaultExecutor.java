@@ -2,6 +2,7 @@ package com.lesofn.dagflow.executor;
 
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 
 /**
  * Legacy default executor holder.
@@ -25,10 +26,16 @@ public class DagFlowDefaultExecutor {
      */
     public static final ExecutorService CALC_DEFAULT_EXECUTOR;
 
+    /**
+     * 默认延迟调度器，用于无自定义 {@link DagFlowExecutor} 时的 retry/timeout 调度。
+     */
+    public static final ScheduledExecutorService SCHEDULER;
+
     static {
         DagFlowExecutor defaultExecutor = DagFlowExecutor.defaultExecutor();
         ASYNC_DEFAULT_EXECUTOR = defaultExecutor.asyncExecutor();
         CALC_DEFAULT_EXECUTOR = defaultExecutor.calcExecutor();
+        SCHEDULER = defaultExecutor.scheduler();
     }
 
     /**

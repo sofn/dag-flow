@@ -18,13 +18,16 @@ public class DagFlowExecutor implements AutoCloseable {
     private final ExecutorService asyncExecutor;
     private final ExecutorService calcExecutor;
     private final ExecutorService syncExecutor;
+    private final ScheduledExecutorService scheduler;
     private final List<ExecutorService> ownedExecutors;
 
     private DagFlowExecutor(ExecutorService asyncExecutor, ExecutorService calcExecutor,
-                            ExecutorService syncExecutor, List<ExecutorService> ownedExecutors) {
+                            ExecutorService syncExecutor, ScheduledExecutorService scheduler,
+                            List<ExecutorService> ownedExecutors) {
         this.asyncExecutor = asyncExecutor;
         this.calcExecutor = calcExecutor;
         this.syncExecutor = syncExecutor;
+        this.scheduler = scheduler;
         this.ownedExecutors = ownedExecutors;
     }
 
@@ -34,30 +37,13 @@ public class DagFlowExecutor implements AutoCloseable {
      * Each call returns a new instance, so different DAGs do not share pools.
      */
     public static DagFlowExecutor defaultExecutor() {
-        int processors = Runtime.getRuntime().availableProcessors();
+        ExecutorService async = createDefaultAsyncExecutor();
+        ExecutorService calc = createDefaultCalcExecutor();
+        ExecutorService sync = createDefaultSyncExecutor();
+        ScheduledExecutorService scheduler = createDefaultScheduler();
 
-        ThreadPoolExecutor async = new ThreadPoolExecutor(
-                processors * 2, processors * 8, 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(processors * 16),
-                new ThreadFactoryBuilder().setNameFormat("dagflow_async-%d").setDaemon(true).build(),
-                new ThreadPoolExecutor.CallerRunsPolicy());
-        async.allowCoreThreadTimeOut(true);
-
-        ThreadPoolExecutor calc = new ThreadPoolExecutor(
-                processors + 1, processors + 1, 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(processors * 4),
-                new ThreadFactoryBuilder().setNameFormat("dagflow_calc-%d").setDaemon(true).build(),
-                new ThreadPoolExecutor.CallerRunsPolicy());
-        calc.allowCoreThreadTimeOut(true);
-
-        ThreadPoolExecutor sync = new ThreadPoolExecutor(
-                0, Math.max(2, processors), 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(),
-                new ThreadFactoryBuilder().setNameFormat("dagflow_sync-%d").setDaemon(true).build(),
-                new ThreadPoolExecutor.CallerRunsPolicy());
-
-        List<ExecutorService> owned = List.of(async, calc, sync);
-        return new DagFlowExecutor(async, calc, sync, owned);
+        List<ExecutorService> owned = new ArrayList<>(List.of(async, calc, sync, scheduler));
+        return new DagFlowExecutor(async, calc, sync, scheduler, owned);
     }
 
     /**
@@ -68,16 +54,11 @@ public class DagFlowExecutor implements AutoCloseable {
     public static DagFlowExecutor virtualThreads() {
         ExecutorService async = Executors.newVirtualThreadPerTaskExecutor();
         ExecutorService calc = Executors.newVirtualThreadPerTaskExecutor();
+        ExecutorService sync = createDefaultSyncExecutor();
+        ScheduledExecutorService scheduler = createDefaultScheduler();
 
-        int processors = Runtime.getRuntime().availableProcessors();
-        ThreadPoolExecutor sync = new ThreadPoolExecutor(
-                0, Math.max(2, processors), 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(),
-                new ThreadFactoryBuilder().setNameFormat("dagflow_sync-%d").setDaemon(true).build(),
-                new ThreadPoolExecutor.CallerRunsPolicy());
-
-        List<ExecutorService> owned = List.of(async, calc, sync);
-        return new DagFlowExecutor(async, calc, sync, owned);
+        List<ExecutorService> owned = new ArrayList<>(List.of(async, calc, sync, scheduler));
+        return new DagFlowExecutor(async, calc, sync, scheduler, owned);
     }
 
     /**
@@ -106,7 +87,10 @@ public class DagFlowExecutor implements AutoCloseable {
             owned.add(sync);
         }
 
-        return new DagFlowExecutor(async, calc, sync, owned);
+        ScheduledExecutorService scheduler = createDefaultScheduler();
+        owned.add(scheduler);
+
+        return new DagFlowExecutor(async, calc, sync, scheduler, owned);
     }
 
     private static ExecutorService createDefaultAsyncExecutor() {
@@ -133,11 +117,22 @@ public class DagFlowExecutor implements AutoCloseable {
 
     private static ExecutorService createDefaultSyncExecutor() {
         int processors = Runtime.getRuntime().availableProcessors();
-        return new ThreadPoolExecutor(
-                0, Math.max(2, processors), 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(),
+        int poolSize = Math.max(2, processors);
+        // Pre-started fixed-size pool for sync commands: avoids the single-thread
+        // serialization of an unbounded queue while keeping the thread count bounded.
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                poolSize, poolSize, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(processors * 4),
                 new ThreadFactoryBuilder().setNameFormat("dagflow_sync-%d").setDaemon(true).build(),
                 new ThreadPoolExecutor.CallerRunsPolicy());
+        pool.allowCoreThreadTimeOut(true);
+        pool.prestartAllCoreThreads();
+        return pool;
+    }
+
+    private static ScheduledExecutorService createDefaultScheduler() {
+        return Executors.newSingleThreadScheduledExecutor(
+                new ThreadFactoryBuilder().setNameFormat("dagflow_scheduler-%d").setDaemon(true).build());
     }
 
     public ExecutorService asyncExecutor() {
@@ -150,6 +145,13 @@ public class DagFlowExecutor implements AutoCloseable {
 
     public ExecutorService syncExecutor() {
         return syncExecutor;
+    }
+
+    /**
+     * Scheduler used for non-blocking retry delays and future timeout tasks.
+     */
+    public ScheduledExecutorService scheduler() {
+        return scheduler;
     }
 
     @Override

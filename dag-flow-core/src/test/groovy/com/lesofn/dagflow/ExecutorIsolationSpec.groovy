@@ -34,6 +34,37 @@ class ExecutorIsolationSpec extends Specification {
         e1.syncExecutor() != e2.syncExecutor()
     }
 
+    def "JobBuilder close shuts down owned executor"() {
+        given:
+        def ctx = new SimpleContext(name: "test")
+        def builder = new JobBuilder<SimpleContext>()
+                .node(CaptureAsync.class)
+
+        when:
+        builder.run(ctx)
+        builder.close()
+
+        then:
+        builder.dagFlowExecutor.asyncExecutor().isShutdown()
+        builder.dagFlowExecutor.calcExecutor().isShutdown()
+        builder.dagFlowExecutor.syncExecutor().isShutdown()
+    }
+
+    def "DynamicDag close shuts down virtual thread executor"() {
+        given:
+        def ctx = new SimpleContext(name: "test")
+        def dag = new DynamicDag<SimpleContext>()
+                .useVirtualThreads()
+                .addNode("capture", new CaptureAsync())
+
+        when:
+        dag.run(ctx)
+        dag.close()
+
+        then:
+        dag.executorOverride.isShutdown()
+    }
+
     def "custom executor is used by async node"() {
         given:
         def customAsync = Executors.newSingleThreadExecutor({ r ->

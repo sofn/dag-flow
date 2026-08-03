@@ -128,6 +128,20 @@ FetchOrder   FetchUser      ← 并行执行（无相互依赖）
        BuildResult
 ```
 
+## 示例
+
+可运行的端到端示例位于 `dag-flow-examples` 模块，覆盖电商价格计算、API 编排（fallback/timeout）、批量处理、Resilience4j/Sentinel/Spring Cloud Circuit Breaker 容错、虚拟线程对比、Spring Bean 依赖以及 Spring Boot 回放。
+
+```bash
+# 运行全部示例
+./gradlew :dag-flow-examples:run
+
+# 运行 Spring Boot 回放示例测试
+./gradlew :dag-flow-examples:test
+```
+
+详见 [dag-flow-examples/README.md](dag-flow-examples/README.md)。
+
 ## 架构
 
 ### 命令层级

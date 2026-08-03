@@ -186,6 +186,24 @@ class DagScenarioSpec extends Specification {
         runner.getResult(SyncJobA.class) == "syncResultA"
     }
 
+    // 多个独立 SyncCommand 节点应提交到 sync 线程池（不再被无界队列串行化到单线程）
+    def "independent sync command nodes use sync thread pool"() {
+        given:
+        def ctx = new SimpleContext(name: "test")
+
+        when:
+        def runner = new JobBuilder<SimpleContext>()
+                .node(SyncJobA.class)
+                .node(SyncJobB.class)
+                .run(ctx)
+
+        then:
+        runner.getResult(SyncJobA.class) == "syncResultA"
+        runner.getResult(SyncJobB.class) == "syncResultB"
+        ctx.data.get("SyncA").toString().startsWith("dagflow_sync-")
+        ctx.data.get("SyncB").toString().startsWith("dagflow_sync-")
+    }
+
     // 单个 CalcCommand 节点执行
     // [CalcJobA]
     def "single calc command node"() {
