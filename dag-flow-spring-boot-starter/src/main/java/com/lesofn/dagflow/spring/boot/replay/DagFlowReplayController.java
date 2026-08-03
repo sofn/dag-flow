@@ -6,6 +6,8 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
@@ -50,13 +52,14 @@ public class DagFlowReplayController {
         for (int i = records.size() - 1; i >= 0; i--) {
             DagFlowReplay r = records.get(i);
             String statusClass = r.isSuccess() ? "success" : "error";
+            String encodedId = URLEncoder.encode(r.getId(), StandardCharsets.UTF_8).replace("+", "%20");
             html.append("<tr>")
-                    .append("<td><code>").append(r.getId()).append("</code></td>")
+                    .append("<td><code>").append(escapeHtml(r.getId())).append("</code></td>")
                     .append("<td>").append(TIME_FMT.format(r.getStartTime())).append("</td>")
                     .append("<td>").append(r.getNodeCount()).append("</td>")
                     .append("<td>").append(r.getTotalDurationMs()).append("ms</td>")
                     .append("<td class='").append(statusClass).append("'>").append(r.isSuccess() ? "SUCCESS" : "FAILED").append("</td>")
-                    .append("<td><a href='/dagflow/replay/").append(r.getId()).append("'>View</a></td>")
+                    .append("<td><a href='/dagflow/replay/").append(encodedId).append("'>View</a></td>")
                     .append("</tr>");
         }
         html.append("</table></div></body></html>");
@@ -121,7 +124,7 @@ public class DagFlowReplayController {
         html.append(HTML_HEAD);
         html.append("<body><div class='container'>");
         html.append("<p><a href='/dagflow/replay'>&larr; Back to list</a></p>");
-        html.append("<h1>DAG Execution ").append(replay.getId()).append("</h1>");
+        html.append("<h1>DAG Execution ").append(escapeHtml(replay.getId())).append("</h1>");
         html.append("<div class='info'>");
         html.append("<span>Time: ").append(TIME_FMT.format(replay.getStartTime())).append("</span>");
         html.append("<span>Nodes: ").append(replay.getNodeCount()).append("</span>");
@@ -150,11 +153,18 @@ public class DagFlowReplayController {
             double startPct = 100.0 * node.getStartOffsetMs() / totalMs;
             double widthPct = Math.max(100.0 * node.getDurationMs() / totalMs, 0.5);
             String barClass = node.isSuccess() ? "bar" : "bar bar-error";
-            String deps = node.getDependencies().isEmpty() ? "" : " \u2190 " + String.join(", ", node.getDependencies());
+            String escapedNodeName = escapeHtml(node.getNodeName());
+            String escapedNodeType = escapeHtml(node.getNodeType());
+            String escapedThreadName = escapeHtml(node.getThreadName());
+            String escapedDeps = node.getDependencies().isEmpty()
+                    ? ""
+                    : " \u2190 " + node.getDependencies().stream()
+                            .map(DagFlowReplayController::escapeHtml)
+                            .collect(Collectors.joining(", "));
 
             html.append("<div class='row'>");
-            html.append("<div class='label' title='").append(node.getNodeType()).append(deps).append("'>");
-            html.append(node.getNodeName());
+            html.append("<div class='label' title='").append(escapedNodeType).append(escapedDeps).append("'>");
+            html.append(escapedNodeName);
             html.append("</div>");
             html.append("<div class='bar-area'>");
             html.append("<div class='").append(barClass).append("' style='left:")
@@ -162,9 +172,9 @@ public class DagFlowReplayController {
                     .append(String.format("%.2f", widthPct)).append("%' title='")
                     .append(node.getStartOffsetMs()).append("-").append(node.getEndOffsetMs())
                     .append("ms (").append(node.getDurationMs()).append("ms) ")
-                    .append(node.getNodeType()).append(" @ ").append(node.getThreadName())
-                    .append("'>");
-            html.append(node.getDurationMs()).append("ms");
+                    .append(escapedNodeType).append(" @ ").append(escapedThreadName)
+                    .append("'>")
+                    .append(node.getDurationMs()).append("ms");
             html.append("</div></div></div>");
         }
         html.append("</div>");
@@ -174,15 +184,24 @@ public class DagFlowReplayController {
         html.append("<table><tr><th>Node</th><th>Type</th><th>Start</th><th>End</th><th>Duration</th><th>Thread</th><th>Deps</th><th>Status</th></tr>");
         for (NodeReplayRecord node : replay.getNodeRecords()) {
             String nodeStatusClass = node.isSuccess() ? "success" : "error";
+            String escapedNodeName = escapeHtml(node.getNodeName());
+            String escapedNodeType = escapeHtml(node.getNodeType());
+            String escapedThreadName = escapeHtml(node.getThreadName());
+            String escapedDeps = node.getDependencies().isEmpty()
+                    ? "-"
+                    : node.getDependencies().stream()
+                            .map(DagFlowReplayController::escapeHtml)
+                            .collect(Collectors.joining(", "));
+            String statusText = node.isSuccess() ? "OK" : escapeHtml(String.valueOf(node.getErrorMessage()));
             html.append("<tr>")
-                    .append("<td><code>").append(node.getNodeName()).append("</code></td>")
-                    .append("<td>").append(node.getNodeType()).append("</td>")
+                    .append("<td><code>").append(escapedNodeName).append("</code></td>")
+                    .append("<td>").append(escapedNodeType).append("</td>")
                     .append("<td>").append(node.getStartOffsetMs()).append("ms</td>")
                     .append("<td>").append(node.getEndOffsetMs()).append("ms</td>")
                     .append("<td><b>").append(node.getDurationMs()).append("ms</b></td>")
-                    .append("<td><code>").append(node.getThreadName()).append("</code></td>")
-                    .append("<td>").append(node.getDependencies().isEmpty() ? "-" : String.join(", ", node.getDependencies())).append("</td>")
-                    .append("<td class='").append(nodeStatusClass).append("'>").append(node.isSuccess() ? "OK" : node.getErrorMessage()).append("</td>")
+                    .append("<td><code>").append(escapedThreadName).append("</code></td>")
+                    .append("<td>").append(escapedDeps).append("</td>")
+                    .append("<td class='").append(nodeStatusClass).append("'>").append(statusText).append("</td>")
                     .append("</tr>");
         }
         html.append("</table>");
@@ -195,8 +214,27 @@ public class DagFlowReplayController {
         return html.toString();
     }
 
+    /**
+     * Escape HTML special characters in untrusted data before inserting it into HTML body or attributes.
+     * Escapes &lt;, &gt;, &amp;, &quot; and &#39; to prevent XSS via script injection or attribute breakout.
+     */
     private static String escapeHtml(String s) {
-        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+        if (s == null) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '&' -> out.append("&amp;");
+                case '<' -> out.append("&lt;");
+                case '>' -> out.append("&gt;");
+                case '"' -> out.append("&quot;");
+                case '\'' -> out.append("&#39;");
+                default -> out.append(c);
+            }
+        }
+        return out.toString();
     }
 
     // ======================== CSS / HTML Head ========================
