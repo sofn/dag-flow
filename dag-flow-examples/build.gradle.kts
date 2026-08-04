@@ -69,3 +69,31 @@ tasks.register<JavaExec>("runSpring") {
     classpath = sourceSets.main.get().runtimeClasspath
     mainClass.set("com.lesofn.dagflow.examples.SpringBeanExample")
 }
+
+tasks.register<JavaExec>("runSerialization") {
+    group = "application"
+    description = "Run the serialization example"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.lesofn.dagflow.examples.SerializationExample")
+}
+
+tasks.register<JavaExec>("runErrorHandling") {
+    group = "application"
+    description = "Run the DAG-level error handling example"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.lesofn.dagflow.examples.ErrorHandlingExample")
+}
+
+tasks.register<JavaExec>("runResultCondition") {
+    group = "application"
+    description = "Run the result-aware conditional execution example"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.lesofn.dagflow.examples.ResultConditionExample")
+}
+
+tasks.register<JavaExec>("runConcurrentBuilder") {
+    group = "application"
+    description = "Run the thread-safe builder concurrency example"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.lesofn.dagflow.examples.ConcurrentBuilderExample")
+}

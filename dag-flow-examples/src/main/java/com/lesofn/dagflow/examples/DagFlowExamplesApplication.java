@@ -24,6 +24,18 @@ public class DagFlowExamplesApplication {
         System.out.println();
 
         SpringBeanExample.main(args);
+        System.out.println();
+
+        SerializationExample.main(args);
+        System.out.println();
+
+        ErrorHandlingExample.main(args);
+        System.out.println();
+
+        ResultConditionExample.main(args);
+        System.out.println();
+
+        ConcurrentBuilderExample.main(args);
 
         System.out.println("\n========== dag-flow Examples Done ==========\n");
     }
