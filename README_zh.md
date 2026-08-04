@@ -33,6 +33,11 @@
 - **智能线程池** — I/O 池（2x–8x 核心数）和 CPU 池（核心数+1），拒绝策略为 `CallerRunsPolicy`
 - **OpenTelemetry 链路追踪** — 内置 `opentelemetry-api` 分布式追踪；每次 DAG 执行创建根 Span，每个节点创建子 Span，批量子任务各自创建 Span — 无 SDK 时为 no-op，零开销
 - **Replay 执行回放** — `enableReplay()` 记录每个节点的开始/结束时间；支持文本甘特图和瀑布流时间线打印；Spring Boot Web UI 位于 `/dagflow/replay`，可配置 LRU 缓存条数
+- **条件执行** — `dependIf()` / `dependIfNot()` 支持运行时分支选择；重载版本可直接使用依赖节点的返回值作为条件
+- **Fallback / 默认值** — 命令可实现 `fallback(context, cause)` 在失败时返回降级结果
+- **DAG 级错误处理** — `JobBuilder.onError()` 可决定抛出异常或忽略失败并查看部分结果
+- **序列化** — `DagFlowContext`、`DagFlowReplay`、`NodeReplayRecord` 实现 `Serializable`
+- **线程安全的 Builder** — `JobBuilder.run()` 每次执行创建独立的节点快照，同一 Builder 可并发复用
 - **错误传播** — 节点异常以 `ExecutionException` 传播，下游节点自动取消
 
 ## 模块结构

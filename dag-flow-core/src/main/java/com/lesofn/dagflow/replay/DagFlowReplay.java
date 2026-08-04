@@ -1,9 +1,9 @@
 package com.lesofn.dagflow.replay;
 
+import java.io.Serializable;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.List;
-import java.util.UUID;
 
 /**
  * Immutable record of a complete DAG execution, including timing data
@@ -11,7 +11,9 @@ import java.util.UUID;
  *
  * @author sofn
  */
-public class DagFlowReplay {
+public class DagFlowReplay implements Serializable {
+
+    private static final long serialVersionUID = 1L;
 
     private final String id;
     private final Instant startTime;

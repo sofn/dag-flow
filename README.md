@@ -35,8 +35,11 @@ Simplify multi-threaded task orchestration — declare dependencies, and the fra
 - **Replay profiling** — `enableReplay()` records per-node start/end timing; print text-based Gantt charts and waterfall timelines; Spring Boot web UI at `/dagflow/replay` with configurable LRU cache
 - **Node timeout** — Per-node and DAG-level timeout support via `CompletableFuture.orTimeout()`; declare via builder `.timeout()` or command `timeout()` method
 - **Lightweight retry** — Built-in per-node retry with configurable max attempts and delay — no external dependencies needed
-- **Conditional execution** — `dependIf()` / `dependIfNot()` enable runtime branch selection; skip nodes based on upstream results
+- **Conditional execution** — `dependIf()` / `dependIfNot()` enable runtime branch selection; result-aware overloads receive the dependency's typed return value
 - **Fallback / default values** — Commands can define `fallback(context, cause)` to return degraded results on failure
+- **DAG-level error handling** — `JobBuilder.onError()` lets you decide whether to rethrow or ignore a failed run and inspect partial results
+- **Serialization** — `DagFlowContext`, `DagFlowReplay`, and `NodeReplayRecord` are `Serializable`
+- **Thread-safe builder** — `JobBuilder.run()` creates per-execution node snapshots; the same builder can be reused concurrently
 - **Error propagation** — Node exceptions propagate as `ExecutionException`; downstream nodes are cancelled
 
 ## Module Structure

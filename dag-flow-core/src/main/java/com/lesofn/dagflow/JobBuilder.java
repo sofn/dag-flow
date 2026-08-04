@@ -4,6 +4,7 @@ import com.lesofn.dagflow.api.DagFlowCommand;
 import com.lesofn.dagflow.api.context.DagFlowContext;
 import com.lesofn.dagflow.api.function.ConsumerCommand;
 import com.lesofn.dagflow.api.function.FunctionCommand;
+import com.lesofn.dagflow.error.DagFlowErrorHandler;
 import com.lesofn.dagflow.exception.DagFlowBuildException;
 import com.lesofn.dagflow.executor.DagFlowDefaultExecutor;
 import com.lesofn.dagflow.executor.DagFlowExecutor;
@@ -12,9 +13,11 @@ import com.lesofn.dagflow.model.DagNodeFactory;
 
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -54,6 +57,11 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * DAG-level timeout for the entire execution
      */
     protected Duration dagTimeout;
+
+    /**
+     * Optional DAG-level error handler.
+     */
+    protected DagFlowErrorHandler<C> errorHandler;
 
     // ======================== Class-based node registration ========================
 
@@ -216,6 +224,41 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return dependIf(depend, condition.negate());
     }
 
+    /**
+     * Add a conditional dependency whose predicate can inspect the dependency's actual return value.
+     * The current node depends on the specified dependency class and will only execute if the
+     * {@code condition} evaluates to true after the dependency completes successfully.
+     *
+     * @param depend    the dependency class
+     * @param condition the condition predicate receiving context and the dependency result
+     * @param <D>       the dependency command type
+     * @param <R>       the dependency result type
+     */
+    @SuppressWarnings("unchecked")
+    public <D extends DagFlowCommand<C, R>, R> JobBuilder<C> dependIf(Class<D> depend, BiPredicate<C, R> condition) {
+        if (this.currentNode == null) {
+            throw new DagFlowBuildException("please add node");
+        }
+        this.currentNode.addDepend(nodeFactory.findOrCreateByClass(depend));
+        this.currentNode.setCondition(context -> {
+            R result = (R) context.getResult(depend);
+            return condition.test(context, result);
+        });
+        return this;
+    }
+
+    /**
+     * Add a conditional dependency with a result-aware negated predicate.
+     *
+     * @param depend    the dependency class
+     * @param condition the condition predicate (will be negated)
+     * @param <D>       the dependency command type
+     * @param <R>       the dependency result type
+     */
+    public <D extends DagFlowCommand<C, R>, R> JobBuilder<C> dependIfNot(Class<D> depend, BiPredicate<C, R> condition) {
+        return dependIf(depend, condition.negate());
+    }
+
     // ======================== Node-level configuration ========================
 
     /**
@@ -290,10 +333,26 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         this.dagTimeout = timeout;
         return this;
     }
+
+    /**
+     * Set a DAG-level error handler. When a node fails or the DAG times out,
+     * the handler is called with the context and root cause.
+     * Returning {@link com.lesofn.dagflow.error.ErrorDecision#IGNORE} will
+     * suppress the exception and return the runner with partial results.
+     *
+     * @param errorHandler the error handler
+     */
+    public JobBuilder<C> onError(DagFlowErrorHandler<C> errorHandler) {
+        this.errorHandler = errorHandler;
+        return this;
+    }
+
     public JobRunner<C> run(C context) throws ExecutionException, InterruptedException {
         JobRunner<C> runner = new JobRunner<>();
-        //每次运行，都执行一次初始化，重置状态
-        nodeFactory.getNodes().forEach(node -> {
+        runner.setErrorHandler(this.errorHandler);
+        // 创建运行时快照：每次 run 使用独立的 DagNode 实例，避免多线程复用 builder 时共享 future/started 状态
+        Collection<DagNode<C, ?>> snapshot = nodeFactory.snapshotNodes();
+        snapshot.forEach(node -> {
             node.init();
             node.setDagFlowExecutor(dagFlowExecutor);
             node.setExecutorOverride(executorOverride);
@@ -302,7 +361,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         if (effectiveDagTimeout == null && this.timeoutMillis > 0) {
             effectiveDagTimeout = Duration.ofMillis(this.timeoutMillis);
         }
-        return runner.run(context, this.nodeFactory, this.replayEnabled, effectiveDagTimeout);
+        return runner.run(context, snapshot, this.replayEnabled, effectiveDagTimeout);
     }
 
     /**

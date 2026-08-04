@@ -266,6 +266,44 @@ public class DagNodeFactory<C extends DagFlowContext> {
         }
     }
 
+    /**
+     * Create a runtime snapshot of the currently registered nodes.
+     * <p>
+     * The snapshot copies node definitions (name, command, timeouts, retries, condition)
+     * and remaps dependencies to the new copies. Runtime state such as {@code future},
+     * {@code started} and {@code skipped} is not shared, so each execution can safely
+     * use its own snapshot even when the builder is reused across threads.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public Collection<DagNode<C, ?>> snapshotNodes() {
+        List<DagNode<C, ?>> originals = new ArrayList<>(nodeNameMap.values());
+        IdentityHashMap<DagNode, DagNode> oldToNew = new IdentityHashMap<>(originals.size() * 2);
+
+        for (DagNode original : originals) {
+            DagNode copy = new DagNode(original.getName());
+            copy.setClazz((Class) original.getClazz());
+            copy.setInstance((DagFlowCommand) original.getInstance());
+            copy.setTimeoutMillis(original.getTimeoutMillis());
+            copy.setTimeout(original.getTimeout());
+            copy.setMaxRetries(original.getMaxRetries());
+            copy.setRetryDelay(original.getRetryDelay());
+            copy.setCondition(original.getCondition());
+            oldToNew.put(original, copy);
+        }
+
+        for (DagNode original : originals) {
+            DagNode copy = oldToNew.get(original);
+            for (DagNode dep : (Set<DagNode>) original.getDepends()) {
+                DagNode depCopy = oldToNew.get(dep);
+                if (depCopy != null) {
+                    copy.addDepend(depCopy);
+                }
+            }
+        }
+
+        return (Collection<DagNode<C, ?>>) (Collection) oldToNew.values();
+    }
+
     public Collection<DagNode<C, ?>> getNodes() {
         return nodeNameMap.values();
     }

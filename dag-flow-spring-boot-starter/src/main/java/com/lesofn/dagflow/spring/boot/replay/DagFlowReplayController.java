@@ -275,6 +275,7 @@ public class DagFlowReplayController {
 
     // ======================== DTO ========================
 
-    public record ReplaySummary(String id, String time, int nodeCount, long durationMs, boolean success) {
+    public record ReplaySummary(String id, String time, int nodeCount, long durationMs, boolean success) implements java.io.Serializable {
+        private static final long serialVersionUID = 1L;
     }
 }

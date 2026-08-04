@@ -5,6 +5,7 @@ import com.lesofn.dagflow.test1.Test1Context
 import spock.lang.Specification
 
 import java.util.concurrent.ExecutionException
+import java.util.function.BiPredicate
 import java.util.function.Predicate
 
 /**
@@ -62,6 +63,36 @@ class ConditionalSpec extends Specification {
         @Override
         Boolean run(Test1Context context) {
             return true
+        }
+    }
+
+    static class ScoreJob implements AsyncCommand<Test1Context, Integer> {
+        @Override
+        Integer run(Test1Context context) {
+            return context.getName() == "vip" ? 80 : 30
+        }
+    }
+
+    static class HighScoreRewardJob implements AsyncCommand<Test1Context, String> {
+        @Override
+        String run(Test1Context context) {
+            return "high_score_reward"
+        }
+    }
+
+    static class LowScoreCouponJob implements AsyncCommand<Test1Context, String> {
+        @Override
+        String run(Test1Context context) {
+            return "low_score_coupon"
+        }
+    }
+
+    static class ResultMergeJob implements AsyncCommand<Test1Context, String> {
+        @Override
+        String run(Test1Context context) {
+            def high = context.getResult(HighScoreRewardJob.class)
+            def low = context.getResult(LowScoreCouponJob.class)
+            return "result:" + (high ?: low)
         }
     }
 
@@ -225,5 +256,73 @@ class ConditionalSpec extends Specification {
 
         then:
         runner.getResult(BuildResultJob.class) == "result:vip_discount_applied"
+    }
+
+    // ======================== Result-aware (BiPredicate) conditions ========================
+
+    def "dependIf with BiPredicate uses dependency result directly"() {
+        given:
+        def context = new Test1Context(name: "vip")
+
+        when:
+        def runner = new JobBuilder<Test1Context>()
+                .node(ScoreJob.class)
+                .node(HighScoreRewardJob.class)
+                    .dependIf(ScoreJob.class, { ctx, score -> score >= 50 } as BiPredicate)
+                .run(context)
+
+        then:
+        runner.getResult(HighScoreRewardJob.class) == "high_score_reward"
+    }
+
+    def "dependIf with BiPredicate skips when condition is false"() {
+        given:
+        def context = new Test1Context(name: "normal")
+
+        when:
+        def runner = new JobBuilder<Test1Context>()
+                .node(ScoreJob.class)
+                .node(HighScoreRewardJob.class)
+                    .dependIf(ScoreJob.class, { ctx, score -> score >= 50 } as BiPredicate)
+                .run(context)
+
+        then:
+        runner.getResult(HighScoreRewardJob.class) == null
+    }
+
+    def "dependIfNot with BiPredicate uses dependency result directly"() {
+        given:
+        def context = new Test1Context(name: "normal")
+
+        when:
+        def runner = new JobBuilder<Test1Context>()
+                .node(ScoreJob.class)
+                .node(LowScoreCouponJob.class)
+                    .dependIfNot(ScoreJob.class, { ctx, score -> score >= 50 } as BiPredicate)
+                .run(context)
+
+        then:
+        runner.getResult(LowScoreCouponJob.class) == "low_score_coupon"
+    }
+
+    def "result-aware condition in diamond topology"() {
+        given:
+        def context = new Test1Context(name: "vip")
+
+        when:
+        def runner = new JobBuilder<Test1Context>()
+                .node(ScoreJob.class)
+                .node(HighScoreRewardJob.class)
+                    .dependIf(ScoreJob.class, { ctx, score -> score >= 50 } as BiPredicate)
+                .node(LowScoreCouponJob.class)
+                    .dependIfNot(ScoreJob.class, { ctx, score -> score >= 50 } as BiPredicate)
+                .node(ResultMergeJob.class)
+                    .depend(HighScoreRewardJob.class, LowScoreCouponJob.class)
+                .run(context)
+
+        then:
+        runner.getResult(HighScoreRewardJob.class) == "high_score_reward"
+        runner.getResult(LowScoreCouponJob.class) == null
+        runner.getResult(ResultMergeJob.class) == "result:high_score_reward"
     }
 }

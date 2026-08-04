@@ -1,5 +1,6 @@
 package com.lesofn.dagflow.replay;
 
+import java.io.Serializable;
 import java.util.List;
 
 /**
@@ -7,7 +8,9 @@ import java.util.List;
  *
  * @author sofn
  */
-public class NodeReplayRecord {
+public class NodeReplayRecord implements Serializable {
+
+    private static final long serialVersionUID = 1L;
 
     private final String nodeName;
     private final String nodeType;

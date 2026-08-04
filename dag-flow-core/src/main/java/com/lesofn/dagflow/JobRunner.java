@@ -2,6 +2,8 @@ package com.lesofn.dagflow;
 
 import com.lesofn.dagflow.api.DagFlowCommand;
 import com.lesofn.dagflow.api.context.DagFlowContext;
+import com.lesofn.dagflow.error.DagFlowErrorHandler;
+import com.lesofn.dagflow.error.ErrorDecision;
 import com.lesofn.dagflow.exception.DagFlowCycleException;
 import com.lesofn.dagflow.exception.DagFlowRunException;
 import com.lesofn.dagflow.model.DagNode;
@@ -17,6 +19,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.time.Duration;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +39,7 @@ public class JobRunner<C extends DagFlowContext> {
     private final Map<String, CompletableFuture<?>> futureMap = new HashMap<>();
     private final Map<Class<?>, String> classNodeNameMap = new HashMap<>();
     private DagFlowReplay replayRecord;
+    private DagFlowErrorHandler<C> errorHandler;
 
     /**
      * Get the replay record after execution (null if replay was not enabled).
@@ -44,16 +48,20 @@ public class JobRunner<C extends DagFlowContext> {
         return replayRecord;
     }
 
+    void setErrorHandler(DagFlowErrorHandler<C> errorHandler) {
+        this.errorHandler = errorHandler;
+    }
+
     JobRunner<C> run(C context, DagNodeFactory<C> nodeFactory) throws ExecutionException, InterruptedException {
-        return run(context, nodeFactory, false, null);
+        return run(context, nodeFactory.getNodes(), false, null);
     }
 
     JobRunner<C> run(C context, DagNodeFactory<C> nodeFactory, boolean replayEnabled) throws ExecutionException, InterruptedException {
-        return run(context, nodeFactory, replayEnabled, null);
+        return run(context, nodeFactory.getNodes(), replayEnabled, null);
     }
 
-    JobRunner<C> run(C context, DagNodeFactory<C> nodeFactory, boolean replayEnabled, Duration dagTimeout) throws ExecutionException, InterruptedException {
-        boolean hasCycle = DagNodeCheck.hasCycle(nodeFactory.getNodes());
+    JobRunner<C> run(C context, Collection<DagNode<C, ?>> nodes, boolean replayEnabled, Duration dagTimeout) throws ExecutionException, InterruptedException {
+        boolean hasCycle = DagNodeCheck.hasCycle(nodes);
         if (hasCycle) {
             throw new DagFlowCycleException("Cycle detected in DAG nodes");
         }
@@ -63,17 +71,17 @@ public class JobRunner<C extends DagFlowContext> {
         // Replay collector (null when disabled — zero overhead)
         DagFlowReplayCollector collector = replayEnabled ? new DagFlowReplayCollector() : null;
 
-        Span dagSpan = DagFlowTracing.startDagSpan(nodeFactory.getNodes().size());
+        Span dagSpan = DagFlowTracing.startDagSpan(nodes.size());
         Context dagContext = Context.current().with(dagSpan);
         try (Scope ignored = dagSpan.makeCurrent()) {
             //设置 OTel 父上下文到每个节点
-            for (DagNode<C, ?> node : nodeFactory.getNodes()) {
+            for (DagNode<C, ?> node : nodes) {
                 node.setParentTraceContext(dagContext);
                 node.setReplayCollector(collector);
             }
 
             //Phase 1: 注册所有节点 future，并为有依赖的节点绑定触发链
-            for (DagNode<C, ?> node : nodeFactory.getNodes()) {
+            for (DagNode<C, ?> node : nodes) {
                 futureMap.put(node.getName(), node.getFuture());
                 if (node.getClazz() != null) {
                     classNodeNameMap.putIfAbsent(node.getClazz(), node.getName());
@@ -102,7 +110,7 @@ public class JobRunner<C extends DagFlowContext> {
             }
 
             //Phase 2: 启动所有无依赖的根节点
-            for (DagNode<C, ?> node : nodeFactory.getNodes()) {
+            for (DagNode<C, ?> node : nodes) {
                 if (CollectionUtils.isEmpty(node.getDepends())) {
                     log.info("start node direct: " + node.getName());
                     node.startNode(context);
@@ -119,6 +127,23 @@ public class JobRunner<C extends DagFlowContext> {
                 collector.onDagEnd(true);
                 this.replayRecord = collector.build();
             }
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            if (errorHandler != null && errorHandler.handle(context, cause) == ErrorDecision.IGNORE) {
+                DagFlowTracing.endSpanOk(dagSpan);
+                if (collector != null) {
+                    collector.onDagEnd(true);
+                    this.replayRecord = collector.build();
+                }
+                log.warn("DagFlow execution error ignored by error handler: {}", cause.getMessage(), cause);
+                return this;
+            }
+            DagFlowTracing.endSpanError(dagSpan, e);
+            if (collector != null) {
+                collector.onDagEnd(false);
+                this.replayRecord = collector.build();
+            }
+            throw e;
         } catch (Exception e) {
             DagFlowTracing.endSpanError(dagSpan, e);
             if (collector != null) {

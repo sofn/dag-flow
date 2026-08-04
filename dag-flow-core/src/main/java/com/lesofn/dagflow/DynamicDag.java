@@ -12,6 +12,7 @@ import com.lesofn.dagflow.model.DagNodeCheck;
 import com.lesofn.dagflow.model.DagNodeFactory;
 
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -142,11 +143,13 @@ public class DynamicDag<C extends DagFlowContext> implements AutoCloseable {
      */
     public JobRunner<C> run(C context) throws ExecutionException, InterruptedException {
         JobRunner<C> runner = new JobRunner<>();
-        nodeFactory.getNodes().forEach(node -> {
+        // 创建运行时快照，保证多次并发 run 不共享节点 future/started 状态
+        Collection<DagNode<C, ?>> snapshot = nodeFactory.snapshotNodes();
+        snapshot.forEach(node -> {
             node.init();
             node.setExecutorOverride(executorOverride);
         });
-        return runner.run(context, this.nodeFactory);
+        return runner.run(context, snapshot, false, null);
     }
 
     /**

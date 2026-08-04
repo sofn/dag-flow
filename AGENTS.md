@@ -56,9 +56,12 @@ git config core.hooksPath .githooks
 1. **API Layer** (`api/`) — Command interfaces: `DagFlowCommand` (root), `SyncCommand`, `AsyncCommand`, `CalcCommand`, `BatchCommand`, plus lambda wrappers (`FunctionCommand`, `ConsumerCommand`)
 2. **Context** (`api/context/`) — `DagFlowContext` (abstract, user-subclassed), `DagFlowContextInjection` (context injection for extensions)
 3. **Model** (`model/`) — `DagNode` (runtime node with future), `DagNodeFactory` (creation/registry), `DagNodeCheck` (DFS cycle detection)
-4. **Builder/Runner** — `JobBuilder` (fluent DAG construction, extensible), `JobRunner` (CompletableFuture-based execution engine)
+4. **Builder/Runner** — `JobBuilder` (fluent DAG construction, extensible, thread-safe via per-execution `DagNode` snapshots), `JobRunner` (CompletableFuture-based execution engine)
 5. **Executor** (`executor/`) — Default thread pools: `ASYNC_DEFAULT_EXECUTOR` (I/O, 2x-8x CPU), `CALC_DEFAULT_EXECUTOR` (CPU, cores+1), `newVirtualThreadExecutor()` (Java 21 virtual threads)
-6. **Spring** (`spring/`) — Optional Spring integration via `SpringContextHolder`
+6. **Error Handling** (`error/`) — `DagFlowErrorHandler` + `ErrorDecision` for DAG-level error handling (`RETHROW` / `IGNORE`)
+7. **Conditional Execution** — `dependIf(Class, BiPredicate)` overloads that receive the dependency's typed result
+8. **Serialization** — `DagFlowContext`, `DagFlowReplay`, `NodeReplayRecord` implement `Serializable`
+9. **Spring** (`spring/`) — Optional Spring integration via `SpringContextHolder`
 
 ### Resilience4j Module (`dag-flow-resilience4j`)
 
@@ -121,12 +124,14 @@ Runnable end-to-end examples:
 - `SpringContextHolderSpec` — `SpringContextHolder` state and property tests
 - `TimeoutSpec` — Node-level and DAG-level timeout tests
 - `RetrySpec` — Lightweight retry mechanism tests
-- `ConditionalSpec` — Conditional execution (dependIf/dependIfNot) tests
+- `ConditionalSpec` — Conditional execution (dependIf/dependIfNot, result-aware BiPredicate) tests
 - `FallbackSpec` — Fallback / default value tests
 - `DynamicDagSpec` — Dynamic DAG assembly tests
 - `ReplaySpec` — Replay execution profiling tests
 - `TracingSpec` — OpenTelemetry tracing tests
 - `VirtualThreadSpec` — Virtual thread executor tests
+- `SerializationSpec` — `DagFlowContext` / `DagFlowReplay` / `NodeReplayRecord` serialization tests
+- `JobBuilderConcurrencySpec` — Concurrent `JobBuilder.run()` reuse tests
 - Test fixtures: `test1/`, `test2/`, `testerror/`
 
 ### Resilience4j Tests (`dag-flow-resilience4j/src/test/`)
