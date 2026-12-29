@@ -169,7 +169,7 @@ class DynamicDagSpec extends Specification {
     }
 
     // SyncCommand 实例
-    def "addNode with SyncCommand runs on caller thread"() {
+    def "addNode with SyncCommand uses the shared runner"() {
         given:
         def dag = new DynamicDag<Ctx>()
         dag.addNode("sync", new SimpleSyncCommand())

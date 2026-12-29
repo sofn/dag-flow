@@ -10,19 +10,23 @@ allprojects {
 }
 
 subprojects {
-    apply(plugin = "java")
+    apply(plugin = "java-library")
+    apply(plugin = "maven-publish")
     apply(plugin = "groovy")
     apply(plugin = "jacoco")
+    apply(plugin = "checkstyle")
+    configure<CheckstyleExtension> {
+        toolVersion = "10.26.1"
+        configFile = rootProject.file("config/checkstyle/checkstyle.xml")
+    }
 
     configure<JavaPluginExtension> {
         toolchain {
-            languageVersion.set(JavaLanguageVersion.of(21))
+            languageVersion.set(JavaLanguageVersion.of(providers.gradleProperty("dagflowJavaVersion").getOrElse("21").toInt()))
         }
     }
 
     repositories {
-        maven("https://maven.aliyun.com/repository/public/")
-        mavenLocal()
         mavenCentral()
     }
 
@@ -32,13 +36,13 @@ subprojects {
 
     tasks.withType<Test> {
         useJUnitPlatform {
-            excludeTags("benchmark")
+            if (name != "benchmark") excludeTags("benchmark")
         }
         finalizedBy(tasks.named("jacocoTestReport"))
     }
 
     tasks.withType<JacocoReport> {
-        dependsOn(tasks.withType<Test>())
+        dependsOn(tasks.named("test"))
         reports {
             xml.required.set(true)
             html.required.set(true)
@@ -48,6 +52,8 @@ subprojects {
     tasks.register<Test>("benchmark") {
         description = "Run performance benchmark tests"
         group = "verification"
+        testClassesDirs = project.the<SourceSetContainer>()["test"].output.classesDirs
+        classpath = project.the<SourceSetContainer>()["test"].runtimeClasspath
         useJUnitPlatform {
             includeTags("benchmark")
         }
@@ -60,17 +66,72 @@ subprojects {
         add("compileOnly", "org.projectlombok:lombok:1.18.46")
         add("annotationProcessor", "org.projectlombok:lombok:1.18.46")
 
-        add("implementation", platform("io.opentelemetry:opentelemetry-bom:1.40.0"))
-        add("implementation", "io.opentelemetry:opentelemetry-api")
-        add("implementation", "io.opentelemetry:opentelemetry-context")
+        add("api", platform("io.opentelemetry:opentelemetry-bom:1.67.0"))
+        add("api", "io.opentelemetry:opentelemetry-api")
+        add("api", "io.opentelemetry:opentelemetry-context")
+
+        add("testImplementation", platform("org.springframework.boot:spring-boot-dependencies:4.1.4"))
+        add("testImplementation", enforcedPlatform("org.apache.groovy:groovy-bom:4.0.34"))
 
         add("testCompileOnly", "org.projectlombok:lombok:1.18.46")
         add("testAnnotationProcessor", "org.projectlombok:lombok:1.18.46")
-        add("testImplementation", "org.apache.logging.log4j:log4j-core:2.25.4")
-        add("testImplementation", "org.apache.logging.log4j:log4j-slf4j2-impl:2.25.4")
+        add("testImplementation", "org.apache.logging.log4j:log4j-core:2.25.6")
+        add("testImplementation", "org.apache.logging.log4j:log4j-slf4j2-impl:2.25.6")
         add("testImplementation", "io.opentelemetry:opentelemetry-sdk-testing")
-        add("testImplementation", "org.apache.groovy:groovy-all:4.0.24")
+        add("testRuntimeOnly", "io.opentelemetry:opentelemetry-api-incubator:1.67.0-alpha")
+        add("testImplementation", "org.apache.groovy:groovy-all:4.0.34")
         add("testImplementation", platform("org.spockframework:spock-bom:2.3-groovy-4.0"))
         add("testImplementation", "org.spockframework:spock-core")
+    }
+}
+
+subprojects {
+    configure<PublishingExtension> {
+        publications {
+            create<MavenPublication>("mavenJava") { from(components["java"]) }
+        }
+        providers.gradleProperty("dagflowRepositoryUrl").orNull?.let { repositoryUrl ->
+            repositories {
+                maven {
+                    url = uri(repositoryUrl)
+                    credentials {
+                        username = providers.environmentVariable("DAGFLOW_REPOSITORY_USERNAME").orNull
+                        password = providers.environmentVariable("DAGFLOW_REPOSITORY_PASSWORD").orNull
+                    }
+                }
+            }
+        }
+    }
+    dependencyLocking { lockAllConfigurations() }
+}
+
+subprojects {
+    configurations.named("checkstyle") {
+        resolutionStrategy.eachDependency {
+            val patchedVersion = when ("${requested.group}:${requested.name}") {
+                "com.google.guava:guava" -> "33.7.2-jre"
+                "org.apache.commons:commons-lang3" -> "3.20.0"
+                "org.bouncycastle:bcprov-jdk18on" -> "1.85"
+                "org.codehaus.plexus:plexus-utils" -> "3.6.1"
+                "org.apache.httpcomponents.client5:httpclient5" -> "5.6.5"
+                "org.apache.httpcomponents.core5:httpcore5" -> "5.4.4"
+                "org.apache.httpcomponents.core5:httpcore5-h2" -> "5.4.4"
+                else -> null
+            }
+            if (patchedVersion != null) {
+                useVersion(patchedVersion)
+                because("Use patched verification-tool dependencies")
+            }
+        }
+    }
+}
+
+subprojects {
+    dependencies {
+        constraints {
+            add("testImplementation", "org.bouncycastle:bcprov-jdk18on:1.85")
+            add("testImplementation", "org.bouncycastle:bctls-jdk18on:1.85")
+            add("testImplementation", "org.bouncycastle:bcutil-jdk18on:1.85")
+        }
     }
 }

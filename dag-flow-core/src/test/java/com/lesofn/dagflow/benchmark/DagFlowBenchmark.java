@@ -32,27 +32,29 @@ public class DagFlowBenchmark {
         int sleepMs = 100;
 
         double platformAvg = runBenchmark("Platform Thread Pool", WARMUP_ROUNDS, MEASURE_ROUNDS, () -> {
-            JobBuilder<BenchmarkContext> builder = new JobBuilder<>();
-            for (int i = 0; i < nodeCount; i++) {
-                int idx = i;
-                builder.node("io_" + idx, (Function<BenchmarkContext, Object>) ctx -> {
-                    simulateIO(sleepMs);
-                    return "io_" + idx;
-                });
+            try (JobBuilder<BenchmarkContext> builder = new JobBuilder<>()) {
+                for (int i = 0; i < nodeCount; i++) {
+                    int idx = i;
+                    builder.node("io_" + idx, (Function<BenchmarkContext, Object>) ctx -> {
+                        simulateIO(sleepMs);
+                        return "io_" + idx;
+                    });
+                }
+                builder.run(new BenchmarkContext());
             }
-            builder.run(new BenchmarkContext());
         });
 
         double virtualAvg = runBenchmark("Virtual Threads", WARMUP_ROUNDS, MEASURE_ROUNDS, () -> {
-            JobBuilder<BenchmarkContext> builder = new JobBuilder<BenchmarkContext>().useVirtualThreads();
-            for (int i = 0; i < nodeCount; i++) {
-                int idx = i;
-                builder.node("io_" + idx, (Function<BenchmarkContext, Object>) ctx -> {
-                    simulateIO(sleepMs);
-                    return "io_" + idx;
-                });
+            try (JobBuilder<BenchmarkContext> builder = new JobBuilder<BenchmarkContext>().useVirtualThreads()) {
+                for (int i = 0; i < nodeCount; i++) {
+                    int idx = i;
+                    builder.node("io_" + idx, (Function<BenchmarkContext, Object>) ctx -> {
+                        simulateIO(sleepMs);
+                        return "io_" + idx;
+                    });
+                }
+                builder.run(new BenchmarkContext());
             }
-            builder.run(new BenchmarkContext());
         });
 
         printComparison(platformAvg, virtualAvg);
@@ -68,27 +70,29 @@ public class DagFlowBenchmark {
         int sleepMs = 50;
 
         double platformAvg = runBenchmark("Platform Thread Pool", WARMUP_ROUNDS, MEASURE_ROUNDS, () -> {
-            JobBuilder<BenchmarkContext> builder = new JobBuilder<>();
-            for (int i = 0; i < nodeCount; i++) {
-                int idx = i;
-                builder.node("io_" + idx, (Function<BenchmarkContext, Object>) ctx -> {
-                    simulateIO(sleepMs);
-                    return "io_" + idx;
-                });
+            try (JobBuilder<BenchmarkContext> builder = new JobBuilder<>()) {
+                for (int i = 0; i < nodeCount; i++) {
+                    int idx = i;
+                    builder.node("io_" + idx, (Function<BenchmarkContext, Object>) ctx -> {
+                        simulateIO(sleepMs);
+                        return "io_" + idx;
+                    });
+                }
+                builder.run(new BenchmarkContext());
             }
-            builder.run(new BenchmarkContext());
         });
 
         double virtualAvg = runBenchmark("Virtual Threads", WARMUP_ROUNDS, MEASURE_ROUNDS, () -> {
-            JobBuilder<BenchmarkContext> builder = new JobBuilder<BenchmarkContext>().useVirtualThreads();
-            for (int i = 0; i < nodeCount; i++) {
-                int idx = i;
-                builder.node("io_" + idx, (Function<BenchmarkContext, Object>) ctx -> {
-                    simulateIO(sleepMs);
-                    return "io_" + idx;
-                });
+            try (JobBuilder<BenchmarkContext> builder = new JobBuilder<BenchmarkContext>().useVirtualThreads()) {
+                for (int i = 0; i < nodeCount; i++) {
+                    int idx = i;
+                    builder.node("io_" + idx, (Function<BenchmarkContext, Object>) ctx -> {
+                        simulateIO(sleepMs);
+                        return "io_" + idx;
+                    });
+                }
+                builder.run(new BenchmarkContext());
             }
-            builder.run(new BenchmarkContext());
         });
 
         printComparison(platformAvg, virtualAvg);
@@ -104,27 +108,29 @@ public class DagFlowBenchmark {
         int sleepMs = 20;
 
         double platformAvg = runBenchmark("Platform Thread Pool", WARMUP_ROUNDS, MEASURE_ROUNDS, () -> {
-            JobBuilder<BenchmarkContext> builder = new JobBuilder<>();
-            for (int i = 0; i < nodeCount; i++) {
-                int idx = i;
-                builder.node("io_" + idx, (Function<BenchmarkContext, Object>) ctx -> {
-                    simulateIO(sleepMs);
-                    return "io_" + idx;
-                });
+            try (JobBuilder<BenchmarkContext> builder = new JobBuilder<>()) {
+                for (int i = 0; i < nodeCount; i++) {
+                    int idx = i;
+                    builder.node("io_" + idx, (Function<BenchmarkContext, Object>) ctx -> {
+                        simulateIO(sleepMs);
+                        return "io_" + idx;
+                    });
+                }
+                builder.run(new BenchmarkContext());
             }
-            builder.run(new BenchmarkContext());
         });
 
         double virtualAvg = runBenchmark("Virtual Threads", WARMUP_ROUNDS, MEASURE_ROUNDS, () -> {
-            JobBuilder<BenchmarkContext> builder = new JobBuilder<BenchmarkContext>().useVirtualThreads();
-            for (int i = 0; i < nodeCount; i++) {
-                int idx = i;
-                builder.node("io_" + idx, (Function<BenchmarkContext, Object>) ctx -> {
-                    simulateIO(sleepMs);
-                    return "io_" + idx;
-                });
+            try (JobBuilder<BenchmarkContext> builder = new JobBuilder<BenchmarkContext>().useVirtualThreads()) {
+                for (int i = 0; i < nodeCount; i++) {
+                    int idx = i;
+                    builder.node("io_" + idx, (Function<BenchmarkContext, Object>) ctx -> {
+                        simulateIO(sleepMs);
+                        return "io_" + idx;
+                    });
+                }
+                builder.run(new BenchmarkContext());
             }
-            builder.run(new BenchmarkContext());
         });
 
         printComparison(platformAvg, virtualAvg);
@@ -141,21 +147,23 @@ public class DagFlowBenchmark {
         int nodeCount = 8;
 
         double platformAvg = runBenchmark("Platform Thread Pool", WARMUP_ROUNDS, MEASURE_ROUNDS, () -> {
-            JobBuilder<BenchmarkContext> builder = new JobBuilder<>();
-            for (int i = 0; i < nodeCount; i++) {
-                int idx = i;
-                builder.node("cpu_" + idx, (CalcCommand<BenchmarkContext, Long>) ctx -> simulateCPU());
+            try (JobBuilder<BenchmarkContext> builder = new JobBuilder<>()) {
+                for (int i = 0; i < nodeCount; i++) {
+                    int idx = i;
+                    builder.node("cpu_" + idx, (CalcCommand<BenchmarkContext, Long>) ctx -> simulateCPU());
+                }
+                builder.run(new BenchmarkContext());
             }
-            builder.run(new BenchmarkContext());
         });
 
         double virtualAvg = runBenchmark("Virtual Threads", WARMUP_ROUNDS, MEASURE_ROUNDS, () -> {
-            JobBuilder<BenchmarkContext> builder = new JobBuilder<BenchmarkContext>().useVirtualThreads();
-            for (int i = 0; i < nodeCount; i++) {
-                int idx = i;
-                builder.node("cpu_" + idx, (CalcCommand<BenchmarkContext, Long>) ctx -> simulateCPU());
+            try (JobBuilder<BenchmarkContext> builder = new JobBuilder<BenchmarkContext>().useVirtualThreads()) {
+                for (int i = 0; i < nodeCount; i++) {
+                    int idx = i;
+                    builder.node("cpu_" + idx, (CalcCommand<BenchmarkContext, Long>) ctx -> simulateCPU());
+                }
+                builder.run(new BenchmarkContext());
             }
-            builder.run(new BenchmarkContext());
         });
 
         printComparison(platformAvg, virtualAvg);
@@ -178,11 +186,15 @@ public class DagFlowBenchmark {
         System.out.println("\n========== Scenario 5: Mixed DAG (5 I/O → CPU aggregate → I/O final) ==========");
 
         double platformAvg = runBenchmark("Platform Thread Pool", WARMUP_ROUNDS, MEASURE_ROUNDS, () -> {
-            buildMixedDag(new JobBuilder<>()).run(new BenchmarkContext());
+            try (JobBuilder<BenchmarkContext> builder = new JobBuilder<BenchmarkContext>()) {
+                buildMixedDag(builder).run(new BenchmarkContext());
+            }
         });
 
         double virtualAvg = runBenchmark("Virtual Threads", WARMUP_ROUNDS, MEASURE_ROUNDS, () -> {
-            buildMixedDag(new JobBuilder<BenchmarkContext>().useVirtualThreads()).run(new BenchmarkContext());
+            try (JobBuilder<BenchmarkContext> builder = new JobBuilder<BenchmarkContext>().useVirtualThreads()) {
+                buildMixedDag(builder).run(new BenchmarkContext());
+            }
         });
 
         printComparison(platformAvg, virtualAvg);
@@ -204,13 +216,17 @@ public class DagFlowBenchmark {
         int sleepMs = 30;
 
         double platformAvg = runBenchmark("Platform Thread Pool", WARMUP_ROUNDS, MEASURE_ROUNDS, () -> {
-            buildMultiLayerDag(new JobBuilder<>(), layers, nodesPerLayer, sleepMs)
-                    .run(new BenchmarkContext());
+            try (JobBuilder<BenchmarkContext> builder = new JobBuilder<BenchmarkContext>()) {
+                buildMultiLayerDag(builder, layers, nodesPerLayer, sleepMs)
+                        .run(new BenchmarkContext());
+            }
         });
 
         double virtualAvg = runBenchmark("Virtual Threads", WARMUP_ROUNDS, MEASURE_ROUNDS, () -> {
-            buildMultiLayerDag(new JobBuilder<BenchmarkContext>().useVirtualThreads(), layers, nodesPerLayer, sleepMs)
-                    .run(new BenchmarkContext());
+            try (JobBuilder<BenchmarkContext> builder = new JobBuilder<BenchmarkContext>().useVirtualThreads()) {
+                buildMultiLayerDag(builder, layers, nodesPerLayer, sleepMs)
+                        .run(new BenchmarkContext());
+            }
         });
 
         printComparison(platformAvg, virtualAvg);

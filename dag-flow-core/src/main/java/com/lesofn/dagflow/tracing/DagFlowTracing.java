@@ -89,7 +89,6 @@ public final class DagFlowTracing {
                 .setParent(parentContext)
                 .setSpanKind(SpanKind.INTERNAL)
                 .setAttribute(ATTR_NODE_NAME, nodeName)
-                .setAttribute(ATTR_BATCH_PARAM, String.valueOf(param))
                 .startSpan();
     }
 

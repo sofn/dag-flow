@@ -8,9 +8,6 @@ import com.lesofn.dagflow.api.function.FunctionCommand;
 import com.lesofn.dagflow.exception.ConstructorException;
 import com.lesofn.dagflow.exception.DagFlowBuildException;
 import com.lesofn.dagflow.spring.SpringContextHolder;
-import org.apache.commons.collections4.CollectionUtils;
-import org.apache.commons.lang3.StringUtils;
-import org.jooq.lambda.Unchecked;
 
 import java.lang.reflect.Constructor;
 import java.util.*;
@@ -23,7 +20,19 @@ public class DagNodeFactory<C extends DagFlowContext> {
     /**
      * 构造方法缓存
      */
-    private static final Map<Class<?>, Constructor<?>> CLASS_CONSTRUCTOR_MAP = new HashMap<>();
+    private static final ClassValue<Constructor<?>> CLASS_CONSTRUCTOR_MAP = new ClassValue<>() {
+        @Override protected Constructor<?> computeValue(Class<?> type) {
+            try { return type.getConstructor(); }
+            catch (NoSuchMethodException failure) { throw new ConstructorException("No public no-argument constructor: " + type.getName(), failure); }
+        }
+    };
+
+    private java.util.function.Function<String, ?> springBeanResolver;
+
+    public void setSpringContext(Object context) {
+        org.springframework.context.ApplicationContext springContext = (org.springframework.context.ApplicationContext) context;
+        this.springBeanResolver = springContext::getBean;
+    }
 
     private static final String FUNC_NODE_PREFIX = "node";
 
@@ -55,7 +64,8 @@ public class DagNodeFactory<C extends DagFlowContext> {
      * @return node name
      */
     public static String getClassNodeName(Class<?> clazz) {
-        return StringUtils.uncapitalize(clazz.getSimpleName());
+        String simpleName = clazz.getSimpleName();
+        return simpleName.isEmpty() ? simpleName : Character.toLowerCase(simpleName.charAt(0)) + simpleName.substring(1);
     }
 
     /**
@@ -95,7 +105,7 @@ public class DagNodeFactory<C extends DagFlowContext> {
         try {
             DagNode<C, T> node = new DagNode<>(nodeName, clazz);
             //初始化类
-            Constructor<?> constructor = CLASS_CONSTRUCTOR_MAP.computeIfAbsent(clazz, Unchecked.function(Class::getConstructor));
+            Constructor<?> constructor = CLASS_CONSTRUCTOR_MAP.get(clazz);
             T instance = (T) constructor.newInstance();
             node.setInstance(instance);
             nodeNameMap.put(nodeName, node);
@@ -129,7 +139,7 @@ public class DagNodeFactory<C extends DagFlowContext> {
         String nodeName = generateAutoName(prefix);
         try {
             DagNode<C, T> node = new DagNode<>(nodeName, clazz);
-            Constructor<?> constructor = CLASS_CONSTRUCTOR_MAP.computeIfAbsent(clazz, Unchecked.function(Class::getConstructor));
+            Constructor<?> constructor = CLASS_CONSTRUCTOR_MAP.get(clazz);
             T instance = (T) constructor.newInstance();
             node.setInstance(instance);
             nodeNameMap.put(nodeName, node);
@@ -164,7 +174,7 @@ public class DagNodeFactory<C extends DagFlowContext> {
         try {
             DagNode<C, T> node = new DagNode<>(nodeName, clazz);
             //初始化类
-            Constructor<?> constructor = CLASS_CONSTRUCTOR_MAP.computeIfAbsent(clazz, Unchecked.function(Class::getConstructor));
+            Constructor<?> constructor = CLASS_CONSTRUCTOR_MAP.get(clazz);
             T instance = (T) constructor.newInstance();
             node.setInstance(instance);
             nodeNameMap.put(nodeName, node);
@@ -180,9 +190,11 @@ public class DagNodeFactory<C extends DagFlowContext> {
         if (nodeNameMap.containsKey(beanName)) {
             return (DagNode<C, T>) nodeNameMap.get(beanName);
         }
-        T bean = SpringContextHolder.getBean(beanName);
+        T bean = springBeanResolver == null ? SpringContextHolder.getBean(beanName) : (T) springBeanResolver.apply(beanName);
         DagNode<C, T> node = new DagNode<>(beanName, bean);
         nodeNameMap.put(beanName, node);
+        firstClassNodeMap.putIfAbsent(org.springframework.aop.support.AopUtils.getTargetClass(bean), node);
+        node.setClazz((Class<T>) org.springframework.aop.support.AopUtils.getTargetClass(bean));
         return node;
     }
 
@@ -213,7 +225,7 @@ public class DagNodeFactory<C extends DagFlowContext> {
     @SuppressWarnings("unchecked")
     public <R> DagNode<C, FunctionCommand<C, R>> createByNameFunction(String beanName, FunctionCommand<C, R> command) {
         if (nodeNameMap.containsKey(beanName)) {
-            return (DagNode<C, FunctionCommand<C, R>>) nodeNameMap.get(beanName);
+            throw new DagFlowBuildException("node already exists: " + beanName);
         }
         DagNode<C, FunctionCommand<C, R>> node = new DagNode<>(beanName, command);
         nodeNameMap.put(beanName, node);
@@ -223,7 +235,7 @@ public class DagNodeFactory<C extends DagFlowContext> {
     @SuppressWarnings("unchecked")
     public <R> DagNode<C, ConsumerCommand<C, R>> createByNameConsumer(String beanName, ConsumerCommand<C, R> command) {
         if (nodeNameMap.containsKey(beanName)) {
-            return (DagNode<C, ConsumerCommand<C, R>>) nodeNameMap.get(beanName);
+            throw new DagFlowBuildException("node already exists: " + beanName);
         }
         DagNode<C, ConsumerCommand<C, R>> node = new DagNode<>(beanName, command);
         nodeNameMap.put(beanName, node);
@@ -238,16 +250,16 @@ public class DagNodeFactory<C extends DagFlowContext> {
         if (dependNode != null) {
             result.add(this.findOrCreateByClass(dependNode));
         }
-        CollectionUtils.emptyIfNull(instance.dependNodeList())
+        Optional.ofNullable(instance.dependNodeList()).orElse(Collections.emptyList())
                 .forEach(it -> result.add(this.findOrCreateByClass(it)));
 
         //根据name获取
         String nodeName = instance.dependNodeName();
-        if (StringUtils.isNoneBlank(nodeName)) {
+        if (nodeName != null && !nodeName.isBlank()) {
             result.add(this.createBySpringBean(nodeName));
         }
 
-        CollectionUtils.emptyIfNull(instance.dependNodeNameList())
+        Optional.ofNullable(instance.dependNodeNameList()).orElse(Collections.emptyList())
                 .forEach(it -> result.add(this.createBySpringBean(it)));
 
         return result;
@@ -287,6 +299,8 @@ public class DagNodeFactory<C extends DagFlowContext> {
             copy.setTimeout(original.getTimeout());
             copy.setMaxRetries(original.getMaxRetries());
             copy.setRetryDelay(original.getRetryDelay());
+            copy.setRetryWhen(original.getRetryWhen());
+            copy.setExponentialBackoff(original.isExponentialBackoff());
             copy.setCondition(original.getCondition());
             oldToNew.put(original, copy);
         }
@@ -301,7 +315,7 @@ public class DagNodeFactory<C extends DagFlowContext> {
             }
         }
 
-        return (Collection<DagNode<C, ?>>) (Collection) oldToNew.values();
+        return (Collection<DagNode<C, ?>>) (Collection) originals.stream().map(oldToNew::get).toList();
     }
 
     public Collection<DagNode<C, ?>> getNodes() {

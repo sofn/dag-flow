@@ -57,6 +57,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * DAG-level timeout for the entire execution
      */
     protected Duration dagTimeout;
+    protected boolean failFast;
 
     /**
      * Optional DAG-level error handler.
@@ -186,6 +187,12 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return this;
     }
 
+    /** Bind bean dependencies to a specific context when multiple contexts coexist. */
+    public JobBuilder<C> springContext(Object context) {
+        nodeFactory.setSpringContext(java.util.Objects.requireNonNull(context));
+        return this;
+    }
+
     public JobBuilder<C> dependSpringBean(String... depends) {
         if (this.currentNode == null) {
             throw new DagFlowBuildException("please add node");
@@ -209,7 +216,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
             throw new DagFlowBuildException("please add node");
         }
         this.currentNode.addDepend(nodeFactory.findOrCreateByClass(depend));
-        this.currentNode.setCondition(condition);
+        this.currentNode.setCondition(this.currentNode.getCondition() == null ? condition : this.currentNode.getCondition().and(condition));
         return this;
     }
 
@@ -240,10 +247,11 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
             throw new DagFlowBuildException("please add node");
         }
         this.currentNode.addDepend(nodeFactory.findOrCreateByClass(depend));
-        this.currentNode.setCondition(context -> {
+        Predicate<C> predicate = context -> {
             R result = (R) context.getResult(depend);
             return condition.test(context, result);
-        });
+        };
+        this.currentNode.setCondition(this.currentNode.getCondition() == null ? predicate : this.currentNode.getCondition().and(predicate));
         return this;
     }
 
@@ -284,8 +292,23 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         if (this.currentNode == null) {
             throw new DagFlowBuildException("please add node");
         }
+        if (maxRetries < 0 || delay == null || delay.isNegative()) throw new IllegalArgumentException("Invalid retry policy");
         this.currentNode.setMaxRetries(maxRetries);
         this.currentNode.setRetryDelay(delay);
+        return this;
+    }
+
+    /** Retry only selected failures, with optional exponential backoff. */
+    public JobBuilder<C> retry(int maxRetries, Duration delay, Predicate<Throwable> retryWhen, boolean exponentialBackoff) {
+        retry(maxRetries, delay);
+        this.currentNode.setRetryWhen(java.util.Objects.requireNonNull(retryWhen));
+        this.currentNode.setExponentialBackoff(exponentialBackoff);
+        return this;
+    }
+
+    /** Stop remaining nodes as soon as any node fails; default is to wait for all nodes. */
+    public JobBuilder<C> failFast(boolean enabled) {
+        this.failFast = enabled;
         return this;
     }
 
@@ -295,6 +318,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * 配置当前 DAG 使用的共享执行器
      */
     public JobBuilder<C> executor(DagFlowExecutor executor) {
+        if (this.dagFlowExecutor != executor) this.dagFlowExecutor.close();
         this.dagFlowExecutor = executor;
         return this;
     }
@@ -311,6 +335,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * 启用虚拟线程执行器 (Java 21+)，所有非 SyncCommand 节点将在虚拟线程上执行
      */
     public JobBuilder<C> useVirtualThreads() {
+        this.dagFlowExecutor.close();
         this.dagFlowExecutor = DagFlowExecutor.virtualThreads();
         return this;
     }
@@ -350,6 +375,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
     public JobRunner<C> run(C context) throws ExecutionException, InterruptedException {
         JobRunner<C> runner = new JobRunner<>();
         runner.setErrorHandler(this.errorHandler);
+        runner.setFailFast(this.failFast);
         // 创建运行时快照：每次 run 使用独立的 DagNode 实例，避免多线程复用 builder 时共享 future/started 状态
         Collection<DagNode<C, ?>> snapshot = nodeFactory.snapshotNodes();
         snapshot.forEach(node -> {

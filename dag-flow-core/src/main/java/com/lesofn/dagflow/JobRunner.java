@@ -16,7 +16,6 @@ import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.collections4.CollectionUtils;
 
 import java.time.Duration;
 import java.util.Collection;
@@ -40,6 +39,13 @@ public class JobRunner<C extends DagFlowContext> {
     private final Map<Class<?>, String> classNodeNameMap = new HashMap<>();
     private DagFlowReplay replayRecord;
     private DagFlowErrorHandler<C> errorHandler;
+    private boolean failFast;
+    private volatile Collection<DagNode<C, ?>> runningNodes = java.util.List.of();
+
+    /** Interrupt submitted work and prevent waiting nodes from starting. */
+    public void cancel() { runningNodes.forEach(DagNode::cancel); }
+
+    void setFailFast(boolean enabled) { failFast = enabled; }
 
     /**
      * Get the replay record after execution (null if replay was not enabled).
@@ -66,7 +72,7 @@ public class JobRunner<C extends DagFlowContext> {
             throw new DagFlowCycleException("Cycle detected in DAG nodes");
         }
 
-        context.setRunner(this);
+        this.runningNodes = nodes;
 
         // Replay collector (null when disabled — zero overhead)
         DagFlowReplayCollector collector = replayEnabled ? new DagFlowReplayCollector() : null;
@@ -87,6 +93,8 @@ public class JobRunner<C extends DagFlowContext> {
                     classNodeNameMap.putIfAbsent(node.getClazz(), node.getName());
                 }
 
+                if (node.getInstance() != null) classNodeNameMap.putIfAbsent(node.getInstance().getClass(), node.getName());
+
                 // Register node in replay collector
                 if (collector != null) {
                     List<String> deps = node.getDepends().stream()
@@ -94,7 +102,7 @@ public class JobRunner<C extends DagFlowContext> {
                             .collect(Collectors.toList());
                     collector.registerNode(node.getName(), node.getCommandType(), deps);
                 }
-                if (!CollectionUtils.isEmpty(node.getDepends())) {
+                if (!node.getDepends().isEmpty()) {
                     CompletableFuture<?>[] depFutures = node.getDepends().stream()
                             .map(DagNode::getFuture)
                             .toArray(CompletableFuture[]::new);
@@ -109,19 +117,30 @@ public class JobRunner<C extends DagFlowContext> {
                 }
             }
 
+            context.setRunner(this);
+            CompletableFuture<Void> allFuture = CompletableFuture.allOf(this.futureMap.values().toArray(new CompletableFuture[]{}));
+            if (failFast) {
+                nodes.forEach(node -> node.getFuture().whenComplete((v, error) -> {
+                    if (error != null && allFuture.completeExceptionally(error)) nodes.forEach(DagNode::cancel);
+                }));
+            }
+            if (dagTimeout != null) {
+                allFuture.orTimeout(dagTimeout.toMillis(), TimeUnit.MILLISECONDS);
+                allFuture.whenComplete((v, e) -> {
+                    if (e instanceof java.util.concurrent.TimeoutException) nodes.forEach(DagNode::cancel);
+                });
+            }
+
             //Phase 2: 启动所有无依赖的根节点
             for (DagNode<C, ?> node : nodes) {
-                if (CollectionUtils.isEmpty(node.getDepends())) {
-                    log.info("start node direct: " + node.getName());
+                if (node.getDepends().isEmpty()) {
+                    log.debug("start node direct: {}", node.getName());
                     node.startNode(context);
                 }
             }
 
-            CompletableFuture<Void> allFuture = CompletableFuture.allOf(this.futureMap.values().toArray(new CompletableFuture[]{}));
-            if (dagTimeout != null) {
-                allFuture.orTimeout(dagTimeout.toMillis(), TimeUnit.MILLISECONDS);
-            }
             allFuture.get();
+            nodes.forEach(DagNode::finishRecording);
             DagFlowTracing.endSpanOk(dagSpan);
             if (collector != null) {
                 collector.onDagEnd(true);
@@ -129,6 +148,8 @@ public class JobRunner<C extends DagFlowContext> {
             }
         } catch (ExecutionException e) {
             Throwable cause = e.getCause() != null ? e.getCause() : e;
+            if (cause instanceof java.util.concurrent.TimeoutException || failFast) nodes.forEach(DagNode::cancel);
+            nodes.forEach(DagNode::finishRecording);
             if (errorHandler != null && errorHandler.handle(context, cause) == ErrorDecision.IGNORE) {
                 DagFlowTracing.endSpanOk(dagSpan);
                 if (collector != null) {
@@ -145,6 +166,8 @@ public class JobRunner<C extends DagFlowContext> {
             }
             throw e;
         } catch (Exception e) {
+            if (e instanceof InterruptedException) nodes.forEach(DagNode::cancel);
+            nodes.forEach(DagNode::finishRecording);
             DagFlowTracing.endSpanError(dagSpan, e);
             if (collector != null) {
                 collector.onDagEnd(false);

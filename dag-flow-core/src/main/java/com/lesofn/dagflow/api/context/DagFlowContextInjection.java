@@ -7,6 +7,7 @@ package com.lesofn.dagflow.api.context;
  * @author sofn
  * @version 1.0 Created at: 2022-01-19 12:26
  */
+@Deprecated
 public interface DagFlowContextInjection<C extends DagFlowContext> {
 
     void setContext(C context);

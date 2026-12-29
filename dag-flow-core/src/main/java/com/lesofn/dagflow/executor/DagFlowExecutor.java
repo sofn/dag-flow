@@ -1,6 +1,5 @@
 package com.lesofn.dagflow.executor;
 
-import com.google.common.util.concurrent.ThreadFactoryBuilder;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -15,11 +14,13 @@ import java.util.concurrent.*;
  */
 public class DagFlowExecutor implements AutoCloseable {
 
-    private final ExecutorService asyncExecutor;
-    private final ExecutorService calcExecutor;
-    private final ExecutorService syncExecutor;
-    private final ScheduledExecutorService scheduler;
+    private ExecutorService asyncExecutor;
+    private ExecutorService calcExecutor;
+    private ExecutorService syncExecutor;
+    private ScheduledExecutorService scheduler;
     private final List<ExecutorService> ownedExecutors;
+    private boolean virtual;
+    private boolean closed;
 
     private DagFlowExecutor(ExecutorService asyncExecutor, ExecutorService calcExecutor,
                             ExecutorService syncExecutor, ScheduledExecutorService scheduler,
@@ -37,13 +38,7 @@ public class DagFlowExecutor implements AutoCloseable {
      * Each call returns a new instance, so different DAGs do not share pools.
      */
     public static DagFlowExecutor defaultExecutor() {
-        ExecutorService async = createDefaultAsyncExecutor();
-        ExecutorService calc = createDefaultCalcExecutor();
-        ExecutorService sync = createDefaultSyncExecutor();
-        ScheduledExecutorService scheduler = createDefaultScheduler();
-
-        List<ExecutorService> owned = new ArrayList<>(List.of(async, calc, sync, scheduler));
-        return new DagFlowExecutor(async, calc, sync, scheduler, owned);
+        return new DagFlowExecutor(null, null, null, null, new ArrayList<>());
     }
 
     /**
@@ -52,13 +47,9 @@ public class DagFlowExecutor implements AutoCloseable {
      * the "non-virtual" sync semantics.
      */
     public static DagFlowExecutor virtualThreads() {
-        ExecutorService async = Executors.newVirtualThreadPerTaskExecutor();
-        ExecutorService calc = Executors.newVirtualThreadPerTaskExecutor();
-        ExecutorService sync = createDefaultSyncExecutor();
-        ScheduledExecutorService scheduler = createDefaultScheduler();
-
-        List<ExecutorService> owned = new ArrayList<>(List.of(async, calc, sync, scheduler));
-        return new DagFlowExecutor(async, calc, sync, scheduler, owned);
+        DagFlowExecutor executor = defaultExecutor();
+        executor.virtual = true;
+        return executor;
     }
 
     /**
@@ -67,39 +58,17 @@ public class DagFlowExecutor implements AutoCloseable {
      * Pools supplied by the caller are never shut down by this executor.
      */
     public static DagFlowExecutor custom(DagFlowExecutorConfig config) {
-        List<ExecutorService> owned = new ArrayList<>();
-
-        ExecutorService async = config.getAsyncExecutor();
-        if (async == null) {
-            async = createDefaultAsyncExecutor();
-            owned.add(async);
-        }
-
-        ExecutorService calc = config.getCalcExecutor();
-        if (calc == null) {
-            calc = createDefaultCalcExecutor();
-            owned.add(calc);
-        }
-
-        ExecutorService sync = config.getSyncExecutor();
-        if (sync == null) {
-            sync = createDefaultSyncExecutor();
-            owned.add(sync);
-        }
-
-        ScheduledExecutorService scheduler = createDefaultScheduler();
-        owned.add(scheduler);
-
-        return new DagFlowExecutor(async, calc, sync, scheduler, owned);
+        return new DagFlowExecutor(config.getAsyncExecutor(), config.getCalcExecutor(),
+                config.getSyncExecutor(), null, new ArrayList<>());
     }
 
     private static ExecutorService createDefaultAsyncExecutor() {
         int processors = Runtime.getRuntime().availableProcessors();
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
                 processors * 2, processors * 8, 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(processors * 16),
-                new ThreadFactoryBuilder().setNameFormat("dagflow_async-%d").setDaemon(true).build(),
-                new ThreadPoolExecutor.CallerRunsPolicy());
+                new LinkedBlockingQueue<>(Math.max(1024, processors * 16)),
+                Thread.ofPlatform().daemon(true).name("dagflow_async-", 0).factory(),
+                new ThreadPoolExecutor.AbortPolicy());
         pool.allowCoreThreadTimeOut(true);
         return pool;
     }
@@ -108,9 +77,9 @@ public class DagFlowExecutor implements AutoCloseable {
         int processors = Runtime.getRuntime().availableProcessors();
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
                 processors + 1, processors + 1, 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(processors * 4),
-                new ThreadFactoryBuilder().setNameFormat("dagflow_calc-%d").setDaemon(true).build(),
-                new ThreadPoolExecutor.CallerRunsPolicy());
+                new LinkedBlockingQueue<>(Math.max(1024, processors * 4)),
+                Thread.ofPlatform().daemon(true).name("dagflow_calc-", 0).factory(),
+                new ThreadPoolExecutor.AbortPolicy());
         pool.allowCoreThreadTimeOut(true);
         return pool;
     }
@@ -118,44 +87,68 @@ public class DagFlowExecutor implements AutoCloseable {
     private static ExecutorService createDefaultSyncExecutor() {
         int processors = Runtime.getRuntime().availableProcessors();
         int poolSize = Math.max(2, processors);
-        // Pre-started fixed-size pool for sync commands: avoids the single-thread
-        // serialization of an unbounded queue while keeping the thread count bounded.
+        // Fixed-size pool starts threads on demand.
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
                 poolSize, poolSize, 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(processors * 4),
-                new ThreadFactoryBuilder().setNameFormat("dagflow_sync-%d").setDaemon(true).build(),
-                new ThreadPoolExecutor.CallerRunsPolicy());
+                new LinkedBlockingQueue<>(Math.max(1024, processors * 4)),
+                Thread.ofPlatform().daemon(true).name("dagflow_sync-", 0).factory(),
+                new ThreadPoolExecutor.AbortPolicy());
         pool.allowCoreThreadTimeOut(true);
-        pool.prestartAllCoreThreads();
         return pool;
     }
 
     private static ScheduledExecutorService createDefaultScheduler() {
-        return Executors.newSingleThreadScheduledExecutor(
-                new ThreadFactoryBuilder().setNameFormat("dagflow_scheduler-%d").setDaemon(true).build());
+        ScheduledThreadPoolExecutor pool = new ScheduledThreadPoolExecutor(1,
+                Thread.ofPlatform().daemon(true).name("dagflow_scheduler-", 0).factory());
+        pool.setKeepAliveTime(60, TimeUnit.SECONDS);
+        pool.allowCoreThreadTimeOut(true);
+        pool.setRemoveOnCancelPolicy(true);
+        pool.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        return pool;
     }
 
-    public ExecutorService asyncExecutor() {
+    public synchronized ExecutorService asyncExecutor() {
+        if (asyncExecutor == null) {
+            asyncExecutor = virtual ? Executors.newVirtualThreadPerTaskExecutor() : createDefaultAsyncExecutor();
+            ownedExecutors.add(asyncExecutor);
+            if (closed) asyncExecutor.shutdown();
+        }
         return asyncExecutor;
     }
 
-    public ExecutorService calcExecutor() {
+    public synchronized ExecutorService calcExecutor() {
+        if (calcExecutor == null) {
+            calcExecutor = virtual ? Executors.newVirtualThreadPerTaskExecutor() : createDefaultCalcExecutor();
+            ownedExecutors.add(calcExecutor);
+            if (closed) calcExecutor.shutdown();
+        }
         return calcExecutor;
     }
 
-    public ExecutorService syncExecutor() {
+    public synchronized ExecutorService syncExecutor() {
+        if (syncExecutor == null) {
+            syncExecutor = createDefaultSyncExecutor();
+            ownedExecutors.add(syncExecutor);
+            if (closed) syncExecutor.shutdown();
+        }
         return syncExecutor;
     }
 
     /**
      * Scheduler used for non-blocking retry delays and future timeout tasks.
      */
-    public ScheduledExecutorService scheduler() {
+    public synchronized ScheduledExecutorService scheduler() {
+        if (scheduler == null) {
+            scheduler = createDefaultScheduler();
+            ownedExecutors.add(scheduler);
+            if (closed) scheduler.shutdown();
+        }
         return scheduler;
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
+        closed = true;
         for (ExecutorService executor : ownedExecutors) {
             if (executor == null || executor.isShutdown()) {
                 continue;

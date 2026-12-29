@@ -6,13 +6,9 @@ import com.lesofn.dagflow.api.function.ConsumerCommand;
 import com.lesofn.dagflow.api.function.FunctionCommand;
 import com.lesofn.dagflow.exception.DagFlowBuildException;
 import com.lesofn.dagflow.exception.DagFlowCycleException;
-import com.lesofn.dagflow.executor.DagFlowDefaultExecutor;
 import com.lesofn.dagflow.model.DagNode;
-import com.lesofn.dagflow.model.DagNodeCheck;
-import com.lesofn.dagflow.model.DagNodeFactory;
 
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -26,7 +22,7 @@ import java.util.stream.Collectors;
  * 与 {@link JobBuilder} 的区别：
  * <ul>
  *   <li>每次 addNode 必须同时传入依赖，不需要在一个地方集中维护</li>
- *   <li>每次添加节点后立即做增量环检测，发现环立即报错</li>
+ *   <li>添加时校验已有名称依赖和自环；运行前校验完整 DAG</li>
  *   <li>天然支持实例对象和 lambda，无需为每个节点创建 Class</li>
  * </ul>
  * <p>
@@ -41,11 +37,9 @@ import java.util.stream.Collectors;
  *
  * @author sofn
  */
-public class DynamicDag<C extends DagFlowContext> implements AutoCloseable {
+public class DynamicDag<C extends DagFlowContext> extends JobBuilder<C> {
 
-    private final DagNodeFactory<C> nodeFactory = new DagNodeFactory<>();
 
-    Executor executorOverride;
 
     /**
      * 添加命令实例节点，同时指定依赖
@@ -127,9 +121,19 @@ public class DynamicDag<C extends DagFlowContext> implements AutoCloseable {
      * 启用虚拟线程执行器 (Java 21+)
      */
     public DynamicDag<C> useVirtualThreads() {
-        this.executorOverride = DagFlowDefaultExecutor.newVirtualThreadExecutor();
+        super.useVirtualThreads();
         return this;
     }
+
+    @Override public DynamicDag<C> enableReplay() { super.enableReplay(); return this; }
+    @Override public DynamicDag<C> dagTimeout(java.time.Duration timeout) { super.dagTimeout(timeout); return this; }
+    @Override public DynamicDag<C> timeout(java.time.Duration timeout) { super.timeout(timeout); return this; }
+    @Override public DynamicDag<C> retry(int count, java.time.Duration delay) { super.retry(count, delay); return this; }
+    @Override public DynamicDag<C> retry(int count, java.time.Duration delay, java.util.function.Predicate<Throwable> predicate, boolean backoff) {
+        super.retry(count, delay, predicate, backoff); return this;
+    }
+    @Override public DynamicDag<C> onError(com.lesofn.dagflow.error.DagFlowErrorHandler<C> handler) { super.onError(handler); return this; }
+    @Override public DynamicDag<C> failFast(boolean enabled) { super.failFast(enabled); return this; }
 
     /**
      * 获取已注册节点数
@@ -142,14 +146,7 @@ public class DynamicDag<C extends DagFlowContext> implements AutoCloseable {
      * 执行 DAG
      */
     public JobRunner<C> run(C context) throws ExecutionException, InterruptedException {
-        JobRunner<C> runner = new JobRunner<>();
-        // 创建运行时快照，保证多次并发 run 不共享节点 future/started 状态
-        Collection<DagNode<C, ?>> snapshot = nodeFactory.snapshotNodes();
-        snapshot.forEach(node -> {
-            node.init();
-            node.setExecutorOverride(executorOverride);
-        });
-        return runner.run(context, snapshot, false, null);
+        return super.run(context);
     }
 
     /**
@@ -168,10 +165,11 @@ public class DynamicDag<C extends DagFlowContext> implements AutoCloseable {
     }
 
     /**
-     * 添加依赖并做增量环检测。如果检测到环，回滚并抛出异常。
+     * 添加依赖并校验自环。完整 DAG 的环由共享 Runner 校验。
      */
     @SuppressWarnings("unchecked")
     private void addDependsAndCheckCycle(DagNode<C, ?> node, String[] depends) {
+        node.addDepends(nodeFactory.parseDepends(node.getInstance()));
         if (depends != null && depends.length > 0) {
             List<DagNode<C, ?>> depNodes = Arrays.stream(depends)
                     .map(depName -> {
@@ -187,12 +185,14 @@ public class DynamicDag<C extends DagFlowContext> implements AutoCloseable {
             node.addDepends(depNodes);
         }
 
-        // 增量环检测
-        List<String> cyclePath = DagNodeCheck.checkCycleOnAdd(node, nodeFactory.getNodes());
-        if (!cyclePath.isEmpty()) {
-            // 回滚：移除刚添加的节点及其依赖边
+        currentNode = node;
+
+        // Named dependencies already exist, so an added edge can only form a self-cycle.
+        // The shared runner validates the complete graph, including command-declared dependencies.
+        if (node.getDepends().contains(node)) {
             removeNode(node.getName());
-            throw new DagFlowCycleException("adding node '" + node.getName() + "' creates cycle: " + String.join(" -> ", cyclePath));
+            currentNode = null;
+            throw new DagFlowCycleException("self-cycle at node: " + node.getName());
         }
     }
 
@@ -208,12 +208,6 @@ public class DynamicDag<C extends DagFlowContext> implements AutoCloseable {
      */
     @Override
     public void close() {
-        if (executorOverride instanceof AutoCloseable) {
-            try {
-                ((AutoCloseable) executorOverride).close();
-            } catch (Exception ignored) {
-                // best effort
-            }
-        }
+        super.close();
     }
 }

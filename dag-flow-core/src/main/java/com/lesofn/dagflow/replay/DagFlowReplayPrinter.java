@@ -166,21 +166,7 @@ public final class DagFlowReplayPrinter {
         long step = totalMs / (markers - 1);
         if (step <= 0) step = 1;
 
-        sb.append(String.format("%-" + nameWidth + "s ", ""));
-        for (int i = 0; i < markers; i++) {
-            long ms = Math.min(i * step, totalMs);
-            String label = ms + "ms";
-            int pos = (int) (ms * BAR_WIDTH / totalMs);
-            if (i == 0) {
-                sb.append(label);
-            } else {
-                int gap = (int) (step * BAR_WIDTH / totalMs) - (i > 1 ? ((i - 1) * step + "ms").length() : ("" + 0 + "ms").length());
-                if (gap < 0) gap = 1;
-                // Just use fixed spacing
-            }
-        }
         // Simple fixed ruler
-        sb.setLength(sb.length() - ((sb.length() > nameWidth + 2) ? sb.length() - nameWidth - 1 : 0));
         sb.append(String.format("%-" + nameWidth + "s ", ""));
         StringBuilder ruler = new StringBuilder();
         for (int i = 0; i < markers && i < 6; i++) {

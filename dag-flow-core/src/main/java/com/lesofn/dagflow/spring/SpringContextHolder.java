@@ -18,17 +18,19 @@ import java.util.*;
 @Component
 public class SpringContextHolder implements ApplicationContextAware, DisposableBean {
 
-    private static ApplicationContext applicationContext;
+    private static volatile ApplicationContext applicationContext;
+    private ApplicationContext ownedContext;
 
     @Override
     public void setApplicationContext(ApplicationContext applicationContext) throws BeansException {
+        this.ownedContext = applicationContext;
         SpringContextHolder.applicationContext = applicationContext;
     }
 
     @Override
     public void destroy() {
         log.debug("Clearing ApplicationContext in SpringContextHolder: " + applicationContext);
-        SpringContextHolder.applicationContext = null;
+        if (SpringContextHolder.applicationContext == ownedContext) SpringContextHolder.applicationContext = null;
     }
 
     public static ApplicationContext getApplicationContext() {

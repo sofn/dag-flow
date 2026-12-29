@@ -1,6 +1,6 @@
 package com.lesofn.dagflow.springcloud.circuitbreaker;
 
-import com.lesofn.dagflow.api.SyncCommand;
+import com.lesofn.dagflow.api.AsyncCommand;
 import com.lesofn.dagflow.api.context.DagFlowContext;
 import org.springframework.cloud.client.circuitbreaker.CircuitBreaker;
 
@@ -14,7 +14,7 @@ import java.util.function.Function;
  *
  * @author sofn
  */
-public class SpringCloudCircuitBreakerCommand<C extends DagFlowContext, R> implements SyncCommand<C, R> {
+public class SpringCloudCircuitBreakerCommand<C extends DagFlowContext, R> implements AsyncCommand<C, R> {
 
     private final Function<C, R> function;
     private CircuitBreaker circuitBreaker;

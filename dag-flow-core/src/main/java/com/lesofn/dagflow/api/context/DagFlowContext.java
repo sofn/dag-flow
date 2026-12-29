@@ -15,7 +15,17 @@ public abstract class DagFlowContext implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
-    private transient JobRunner<? extends DagFlowContext> runner;
+    private transient volatile JobRunner<? extends DagFlowContext> runner;
+
+    /** Cancel the execution associated with this context, if it has started. */
+    public void cancel() {
+        JobRunner<?> active = runner;
+        if (active != null) active.cancel();
+    }
+
+    public com.lesofn.dagflow.replay.DagFlowReplay getReplayRecord() {
+        return runner == null ? null : runner.getReplayRecord();
+    }
 
     public <C extends DagFlowContext, T extends DagFlowCommand<C, R>, R> R getResult(Class<T> clazz) {
         return runner.getResultNow(clazz);

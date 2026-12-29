@@ -7,7 +7,7 @@
 声明任务依赖关系，框架自动最大化并行度，简化多线程任务编排开发。
 
 [![Java](https://img.shields.io/badge/Java-21%2B-blue?logo=openjdk)](https://openjdk.org/)
-[![Gradle](https://img.shields.io/badge/Gradle-8.10-02303A?logo=gradle)](https://gradle.org/)
+[![Gradle](https://img.shields.io/badge/Gradle-9.5.1-02303A?logo=gradle)](https://gradle.org/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green)](LICENSE)
 
 [**English**](README.md) | [**中文**](README_zh.md)
@@ -19,7 +19,7 @@
 ## 特性
 
 - **基于 DAG 的并行执行** — 基于 `CompletableFuture`，根据声明的依赖关系自动最大化并行度
-- **多种命令类型** — `SyncCommand`（调用线程）、`AsyncCommand`（I/O 线程池）、`CalcCommand`（CPU 线程池）、`BatchCommand`（扇出，支持 ALL/ANY/AT_LEAST_N 策略）
+- **多种命令类型** — `SyncCommand`（独立 Sync 线程池）、`AsyncCommand`（I/O 线程池）、`CalcCommand`（CPU 线程池）、`BatchCommand`（扇出，支持 ALL/ANY/AT_LEAST_N 策略）
 - **环路检测** — 执行前基于 DFS 的环路检测，清晰的错误报告
 - **流式构建 API** — 链式调用 `.node().depend()`；Builder 可跨多次运行复用
 - **自动命名** — `node(Class)` 自动生成名称（`fetchOrder#0`、`fetchOrder#1`、...）；`node(Function)` 使用 `node#0`、`node#1`、...
@@ -113,14 +113,16 @@ public class CalcDiscount implements CalcCommand<OrderContext, BigDecimal> {
 OrderContext context = new OrderContext();
 context.setOrderId("12345");
 
-JobRunner<OrderContext> runner = new JobBuilder<OrderContext>()
-        .node(FetchOrder.class)
-        .node(FetchUser.class)
-        .node(CalcDiscount.class).depend(FetchOrder.class, FetchUser.class)
-        .node(BuildResult.class).depend(CalcDiscount.class)
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    JobRunner<OrderContext> runner = builder
+            .node(FetchOrder.class)
+            .node(FetchUser.class)
+            .node(CalcDiscount.class).depend(FetchOrder.class, FetchUser.class)
+            .node(BuildResult.class).depend(CalcDiscount.class)
+            .run(context);
 
-Result result = runner.getResult(BuildResult.class);
+    Result result = runner.getResult(BuildResult.class);
+}
 ```
 
 以上代码构建并执行如下 DAG：
@@ -153,7 +155,7 @@ FetchOrder   FetchUser      ← 并行执行（无相互依赖）
 
 ```
 DagFlowCommand<C, R>                  // 基础接口: R run(C context)
-├── SyncCommand<C, R>                  // 在调用线程执行
+├── SyncCommand<C, R>                  // 在独立 Sync 线程池执行
 ├── AsyncCommand<C, R>                 // 在 I/O 线程池执行
 ├── CalcCommand<C, R>                  // 在 CPU 线程池执行
 │   ├── FunctionCommand                // Lambda Function<C, R> 包装
@@ -196,11 +198,13 @@ DagFlowCommand<C, R>                  // 基础接口: R run(C context)
 使用 `node(Class)` 时无需指定名称，dag-flow 自动生成 `className#0`、`className#1`、... 形式的名称：
 
 ```java
-new JobBuilder<OrderContext>()
-        .node(FetchOrder.class)       // 自动命名 "fetchOrder#0"
-        .node(FetchOrder.class)       // 自动命名 "fetchOrder#1"
-        .node(CalcDiscount.class)     // 自动命名 "calcDiscount#0"
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(FetchOrder.class)       // 自动命名 "fetchOrder#0"
+            .node(FetchOrder.class)       // 自动命名 "fetchOrder#1"
+            .node(CalcDiscount.class)     // 自动命名 "calcDiscount#0"
+            .run(context);
+}
 ```
 
 Lambda 节点使用 `node` 前缀：`node#0`、`node#1`、...
@@ -216,18 +220,20 @@ builder.node("myCustomName", FetchOrder.class);
 结果可以通过节点类或节点名称获取。自动命名节点使用生成的名称（`fetchOrder#0`、`node#1` 等），显式命名节点使用指定的名称。
 
 ```java
-JobRunner<OrderContext> runner = new JobBuilder<OrderContext>()
-        .node("fetchOrder", FetchOrder.class)
-        .node("calcDiscount", CalcDiscount.class).depend("fetchOrder")
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    JobRunner<OrderContext> runner = builder
+            .node("fetchOrder", FetchOrder.class)
+            .node("calcDiscount", CalcDiscount.class).depend("fetchOrder")
+            .run(context);
 
-// 按类获取
-Order order = runner.getResult(FetchOrder.class);
-Order orderFromContext = context.getResult(FetchOrder.class);
+    // 按类获取
+    Order order = runner.getResult(FetchOrder.class);
+    Order orderFromContext = context.getResult(FetchOrder.class);
 
-// 按名称获取
-Order orderByName = runner.getResult("fetchOrder");
-Order orderByNameFromContext = context.getResult("fetchOrder");
+    // 按名称获取
+    Order orderByName = runner.getResult("fetchOrder");
+    Order orderByNameFromContext = context.getResult("fetchOrder");
+}
 ```
 
 `JobRunner` 和 `DagFlowContext` 都提供了 `getResult(Class)` 和 `getResult(String)`，因此无需类引用即可按名称或自动命名获取节点结果。
@@ -237,13 +243,15 @@ Order orderByNameFromContext = context.getResult("fetchOrder");
 轻量级逻辑无需创建类：
 
 ```java
-new JobBuilder<OrderContext>()
-        .node(FetchOrder.class)
-        .node("format", (Function<OrderContext, String>) ctx -> {
-            Order order = ctx.getResult(FetchOrder.class);
-            return order.toString();
-        }).depend(FetchOrder.class)
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(FetchOrder.class)
+            .node("format", (Function<OrderContext, String>) ctx -> {
+                Order order = ctx.getResult(FetchOrder.class);
+                return order.toString();
+            }).depend(FetchOrder.class)
+            .run(context);
+}
 ```
 
 ### 批量命令
@@ -336,9 +344,11 @@ public class CalcDiscount implements CalcCommand<OrderContext, BigDecimal> {
 }
 
 // Builder 中无需调用 .depend()
-new JobBuilder<OrderContext>()
-        .node(CalcDiscount.class)      // 自动解析对 FetchOrder 的依赖
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(CalcDiscount.class)      // 自动解析对 FetchOrder 的依赖
+            .run(context);
+}
 ```
 
 ### Resilience4j 集成
@@ -356,10 +366,12 @@ Resilience4jCommand<MyContext, String> command =
                 .withCircuitBreaker(cb)
                 .withRetry(retry);
 
-JobRunner<MyContext> runner = new Resilience4jJobBuilder<MyContext>()
-        .addResilience4jNode("protectedCall", command)
-        .node(DownstreamJob.class).depend("protectedCall")
-        .run(context);
+try (Resilience4jJobBuilder<MyContext> builder = new Resilience4jJobBuilder<MyContext>()) {
+    JobRunner<MyContext> runner = builder
+            .addResilience4jNode("protectedCall", command)
+            .node(DownstreamJob.class).depend("protectedCall")
+            .run(context);
+}
 ```
 
 支持的装饰器：`CircuitBreaker`（熔断器）、`Retry`（重试）、`Bulkhead`（隔离仓）、`RateLimiter`（限流器）、`TimeLimiter`（超时控制）— 可自由组合。
@@ -385,10 +397,12 @@ SentinelCommand<MyContext, String> command =
         new SentinelCommand<>("myResource", ctx -> callRemoteService(ctx))
                 .withFallback((ctx, cause) -> "fallback");
 
-JobRunner<MyContext> runner = new SentinelJobBuilder<MyContext>()
-        .addSentinelNode("protectedCall", command)
-        .node(DownstreamJob.class).depend("protectedCall")
-        .run(context);
+try (SentinelJobBuilder<MyContext> builder = new SentinelJobBuilder<MyContext>()) {
+    JobRunner<MyContext> runner = builder
+            .addSentinelNode("protectedCall", command)
+            .node(DownstreamJob.class).depend("protectedCall")
+            .run(context);
+}
 ```
 
 当 Sentinel 拦截调用（`BlockException`）或业务函数失败时，会调用 fallback。
@@ -408,10 +422,12 @@ SpringCloudCircuitBreakerCommand<MyContext, String> command =
                 .withCircuitBreaker(cb)
                 .withFallback(cause -> "fallback");
 
-JobRunner<MyContext> runner = new SpringCloudCircuitBreakerJobBuilder<MyContext>()
-        .addCircuitBreakerNode("protectedCall", command)
-        .node(DownstreamJob.class).depend("protectedCall")
-        .run(context);
+try (SpringCloudCircuitBreakerJobBuilder<MyContext> builder = new SpringCloudCircuitBreakerJobBuilder<MyContext>()) {
+    JobRunner<MyContext> runner = builder
+            .addCircuitBreakerNode("protectedCall", command)
+            .node(DownstreamJob.class).depend("protectedCall")
+            .run(context);
+}
 ```
 
 兼容任何 `org.springframework.cloud.client.circuitbreaker.CircuitBreaker` 实现。
@@ -441,10 +457,12 @@ public class OrderService implements AsyncCommand<OrderContext, Order> {
 }
 
 // 在 DAG 构建中通过名称引用 Spring Bean
-new JobBuilder<OrderContext>()
-        .node(CalcDiscount.class)
-        .dependSpringBean("orderService")   // 从 Spring ApplicationContext 中解析
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(CalcDiscount.class)
+            .dependSpringBean("orderService")   // 从 Spring ApplicationContext 中解析
+            .run(context);
+}
 ```
 
 通过 `application.properties` / `application.yml` 配置：
@@ -459,15 +477,17 @@ dagflow.enabled=false
 一行代码启用虚拟线程：
 
 ```java
-JobRunner<MyContext> runner = new JobBuilder<MyContext>()
-        .useVirtualThreads()                   // 启用虚拟线程
-        .node(FetchOrder.class)                // AsyncCommand → 虚拟线程
-        .node(FetchUser.class)                 // AsyncCommand → 虚拟线程
-        .node(CalcDiscount.class).depend(FetchOrder.class, FetchUser.class)
-        .run(context);
+try (JobBuilder<MyContext> builder = new JobBuilder<MyContext>()) {
+    JobRunner<MyContext> runner = builder
+            .useVirtualThreads()                   // 启用虚拟线程
+            .node(FetchOrder.class)                // AsyncCommand → 虚拟线程
+            .node(FetchUser.class)                 // AsyncCommand → 虚拟线程
+            .node(CalcDiscount.class).depend(FetchOrder.class, FetchUser.class)
+            .run(context);
+}
 ```
 
-- `SyncCommand` — 仍在调用线程上执行（不变）
+- `SyncCommand` — 仍在独立 Sync 线程池上执行
 - `AsyncCommand` / `CalcCommand` — 在虚拟线程上执行，替代传统线程池
 - 不调用 `useVirtualThreads()` 时，使用传统 I/O 和 CPU 线程池（默认行为）
 
@@ -489,13 +509,15 @@ dag-flow 自动为每次 DAG 执行创建分布式追踪 Span。当 classpath �
 DagFlowTracing.setOpenTelemetry(myOpenTelemetrySdk);
 
 // 正常运行 DAG — Span 自动创建
-new JobBuilder<MyContext>()
-        .node(FetchOrder.class)
-        .node(CalcDiscount.class).depend(FetchOrder.class)
-        .run(context);
+try (JobBuilder<MyContext> builder = new JobBuilder<MyContext>()) {
+    builder
+            .node(FetchOrder.class)
+            .node(CalcDiscount.class).depend(FetchOrder.class)
+            .run(context);
 
-// 重置为 GlobalOpenTelemetry
-DagFlowTracing.setOpenTelemetry(null);
+    // 重置为 GlobalOpenTelemetry
+    DagFlowTracing.setOpenTelemetry(null);
+}
 ```
 
 Spring Boot 配置：
@@ -510,22 +532,24 @@ dagflow.tracing-enabled=false
 启用执行分析，记录每个节点的执行时间。执行完成后可打印文本甘特图或瀑布流时间线：
 
 ```java
-JobRunner<MyContext> runner = new JobBuilder<MyContext>()
-        .enableReplay()                           // 启用执行记录
-        .node(FetchOrder.class)
-        .node(FetchUser.class)
-        .node(CalcDiscount.class).depend(FetchOrder.class, FetchUser.class)
-        .node(BuildResult.class).depend(CalcDiscount.class)
-        .run(context);
+try (JobBuilder<MyContext> builder = new JobBuilder<MyContext>()) {
+    JobRunner<MyContext> runner = builder
+            .enableReplay()                           // 启用执行记录
+            .node(FetchOrder.class)
+            .node(FetchUser.class)
+            .node(CalcDiscount.class).depend(FetchOrder.class, FetchUser.class)
+            .node(BuildResult.class).depend(CalcDiscount.class)
+            .run(context);
 
-// 获取执行记录
-DagFlowReplay replay = runner.getReplayRecord();
+    // 获取执行记录
+    DagFlowReplay replay = runner.getReplayRecord();
 
-// 打印文本甘特图
-System.out.println(replay.toGantt());
+    // 打印文本甘特图
+    System.out.println(replay.toGantt());
 
-// 打印 Chrome DevTools 风格的瀑布流时间线
-System.out.println(replay.toTimeline());
+    // 打印 Chrome DevTools 风格的瀑布流时间线
+    System.out.println(replay.toTimeline());
+}
 ```
 
 甘特图输出示例：
@@ -686,8 +710,164 @@ dag-flow/
 ## 环境要求
 
 - **Java** 21+
-- **Gradle** 8.10+（已包含 Wrapper）
+- **Gradle** 9.5.1（已包含 Wrapper）
 
 ## 许可证
 
 [Apache License 2.0](LICENSE)
+
+## 执行语义与资源管理
+
+复用配置完成的 `JobBuilder` 处理并发请求，并在应用关闭时调用 `close()`；单次执行使用 try-with-resources。默认线程池首次使用时创建，替换时关闭旧配置，外部传入的池由调用方管理。队列满时节点以 `RejectedExecutionException` 失败。
+
+DAG 超时从根节点提交前计时，超时和取消阻止下游节点及重试启动，并中断已提交任务。ANY / AT_LEAST_N 达到所需成功数后中断其余批任务。中断需要客户端配合，不响应中断的客户端必须自行设置请求超时。节点超时调用 fallback，回放仍记录 TIMEOUT，追踪仍记录错误。默认等待其他节点，`failFast(true)` 可开启快速失败。
+
+`retry(count, delay, predicate, true)` 支持按异常类型筛选及指数退避；Error 不重试且不进入 fallback。多个条件以 AND 合并；同类节点按首次注册顺序查询，多个实例请用名称区分。
+
+DynamicDag 复用 JobBuilder 的执行、超时、重试、错误处理和回放配置。执行失败后可从 `context.getReplayRecord()` 取得记录。starter 开启回放页面并不会自动保存：注入 DagFlowReplayStore，在启用 enableReplay 的执行外层 finally 中调用 `store.put(context.getReplayRecord())`。回放接口须配置应用鉴权和网络访问控制，默认追踪不写入批参数。
+
+发布命令：`./gradlew publish -PdagflowRepositoryUrl=https://your-repository.example/snapshots`，凭据使用 DAGFLOW_REPOSITORY_USERNAME / DAGFLOW_REPOSITORY_PASSWORD 环境变量；本地集成可用 publishToMavenLocal。本项目未声明 Maven Central 已发布版本。CI 在 Java 21 和 25 执行构建、测试、基准及示例。
+
+AI 示例使用模拟客户端展示多路召回、合并和主模型超时切换备用模型，不封装模型 SDK。试点评估 P95 延迟、超时后继续调用的数量和线程峰值；长周期 Agent、人工审批和持久化工作流不属于本框架范围。
+
+以下 API 细节与英文文档保持一致：
+
+## 超时控制
+
+dag-flow 支持节点和整个 DAG 的超时，避免无限等待。
+
+### 构建器配置节点超时
+
+```java
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(FetchOrder.class).timeout(Duration.ofSeconds(3))   // 3s timeout for this node
+            .node(CalcDiscount.class).depend(FetchOrder.class)
+            .run(context);
+}
+```
+
+### 命令声明节点超时
+
+命令可以通过覆盖 `timeout()` 声明超时：
+
+```java
+public class FetchOrder implements AsyncCommand<OrderContext, Order> {
+    @Override
+    public Duration timeout() {
+        return Duration.ofSeconds(3);   // declare timeout in the command itself
+    }
+
+    @Override
+    public Order run(OrderContext context) {
+        return orderService.getById(context.getOrderId());
+    }
+}
+```
+
+构建器设置的超时优先于命令声明。
+
+### DAG 超时
+
+```java
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(FetchOrder.class)
+            .node(CalcDiscount.class).depend(FetchOrder.class)
+            .dagTimeout(Duration.ofSeconds(10))   // entire DAG must finish in 10s
+            .run(context);
+}
+```
+
+节点超时会中断工作并调用已配置的 fallback；没有 fallback 时，以 TimeoutException 失败，run() 向调用方抛出 ExecutionException。DAG 超时会取消其余节点。
+
+## 轻量重试
+
+core 模块内置节点重试，无需外部依赖：
+
+```java
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(FetchOrder.class).retry(3, Duration.ofMillis(100))   // 3 retries, 100ms delay
+            .node(CalcDiscount.class).depend(FetchOrder.class)
+            .run(context);
+}
+```
+
+- 节点失败后最多重试 maxRetries 次，重试之间等待指定间隔。
+- 重试耗尽后传播异常，或调用已配置的 fallback。
+- 每个节点使用独立的重试策略。
+- 批任务的每一项分别重试。
+
+## 条件执行
+
+使用 dependIf() 和 dependIfNot()，根据上游结果在运行时选择分支：
+
+```java
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(CheckVip.class)
+            .node(VipDiscount.class)
+                .dependIf(CheckVip.class, ctx -> ctx.getResult(CheckVip.class))
+            .node(NormalDiscount.class)
+                .dependIfNot(CheckVip.class, ctx -> ctx.getResult(CheckVip.class))
+            .node(BuildResult.class).depend(VipDiscount.class, NormalDiscount.class)
+            .run(context);
+}
+```
+
+```
+                CheckVip
+               /        \
+   [if true]  /          \  [if false]
+    VipDiscount    NormalDiscount
+               \        /
+              BuildResult       ← 从执行的分支取得非 null 结果
+```
+
+- dependIf(dep, predicate)：增加依赖，条件为 true 时执行。
+- dependIfNot(dep, predicate)：增加依赖，条件为 false 时执行。
+- 跳过的节点返回 null，仍触发下游。
+- 所有依赖完成后才计算条件，此时可调用 ctx.getResult()。
+
+## Fallback 与默认值
+
+命令可以定义 fallback()，在失败时返回降级结果：
+
+```java
+public class FetchOrder implements AsyncCommand<OrderContext, Order> {
+    @Override
+    public Order run(OrderContext context) throws Exception {
+        return orderService.getById(context.getOrderId());   // may throw
+    }
+
+    @Override
+    public Order fallback(OrderContext context, Throwable cause) {
+        return Order.empty();   // return a default/degraded result
+    }
+
+    @Override
+    public boolean hasFallback() {
+        return true;   // must return true to enable fallback
+    }
+}
+```
+
+- 节点失败且重试耗尽后调用 fallback(context, cause)；节点超时也调用 fallback。Error 不进入 fallback。
+- fallback 成功时，节点返回降级结果。
+- 下游可将降级结果作为正常结果使用。
+- fallback 自身失败时继续传播异常。
+- hasFallback() 必须返回 true 才启用降级。
+
+**组合重试与降级：**
+
+```java
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(FetchOrder.class).retry(2, Duration.ofMillis(100))   // retry 2 times, then fallback
+            .run(context);
+}
+```
+
+
+同一 JVM 存在多个 Spring 上下文时，在注册 Bean 依赖之前为构建器调用 `springContext(applicationContext)`；遗留静态 SpringContextHolder 默认解析最近注入的上下文。

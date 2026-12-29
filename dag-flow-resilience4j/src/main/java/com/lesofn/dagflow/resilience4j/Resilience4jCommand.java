@@ -1,6 +1,6 @@
 package com.lesofn.dagflow.resilience4j;
 
-import com.lesofn.dagflow.api.SyncCommand;
+import com.lesofn.dagflow.api.AsyncCommand;
 import com.lesofn.dagflow.api.context.DagFlowContext;
 import io.github.resilience4j.bulkhead.Bulkhead;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
@@ -23,7 +23,7 @@ import java.util.function.Supplier;
  *
  * @author sofn
  */
-public class Resilience4jCommand<C extends DagFlowContext, R> implements SyncCommand<C, R> {
+public class Resilience4jCommand<C extends DagFlowContext, R> implements AsyncCommand<C, R> {
 
     public static final AttributeKey<String> ATTR_DECORATORS = AttributeKey.stringKey("dagflow.resilience4j.decorators");
 
@@ -60,6 +60,7 @@ public class Resilience4jCommand<C extends DagFlowContext, R> implements SyncCom
     }
 
     public Resilience4jCommand<C, R> withTimeLimiter(TimeLimiter timeLimiter, ScheduledExecutorService executor) {
+        if (timeLimiter != null && executor == null) throw new IllegalArgumentException("TimeLimiter requires a scheduler");
         this.timeLimiter = timeLimiter;
         this.timeLimiterExecutor = executor;
         return this;
