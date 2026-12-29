@@ -871,3 +871,5 @@ try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
 
 
 同一 JVM 存在多个 Spring 上下文时，在注册 Bean 依赖之前为构建器调用 `springContext(applicationContext)`；遗留静态 SpringContextHolder 默认解析最近注入的上下文。
+
+更新依赖时，使用全新的 GRADLE_USER_HOME 生成校验元数据，覆盖父 POM 和 Gradle module 文件。随后启用严格校验运行构建，并由 CI 验证新缓存的依赖图。

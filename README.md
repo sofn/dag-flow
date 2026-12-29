@@ -876,3 +876,5 @@ CI builds and tests on Java 21 and 25, runs the real benchmark task and examples
 The benchmark results above are historical measurements, not guarantees. Measure P95 latency, calls continuing after timeout and peak thread count in the intended workload. `AiOrchestrationExample` uses a fake model client to demonstrate retrieval, merging and timeout fallback without a model SDK. Long-lived agents, human approval and durable workflows remain outside this in-process DAG framework.
 
 For multiple Spring contexts, bind each builder with `springContext(applicationContext)` before registering bean dependencies. The legacy static SpringContextHolder resolves the most recently injected context.
+
+Generate verification metadata with a fresh `GRADLE_USER_HOME` when updating dependencies, so parent POMs and Gradle module files are included. Run the build with strict verification afterward and let CI validate the fresh-cache dependency graph.

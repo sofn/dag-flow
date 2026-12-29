@@ -43,6 +43,7 @@ The default failure policy continues to wait for other nodes; applications can s
 | Independent Maven-local extension consumer | Compiled and ran with only the resilience4j extension dependency; core API was exposed transitively |
 | All four extension POMs | core dependency has compile scope |
 | OSV batch scan of final dependency locks, including tests and Checkstyle | 214 unique Maven coordinates; no matching advisories on 2026-12-30 |
+| Complete dependency resolution from a fresh Gradle cache | Passed clean build, 319 tests, 6 benchmarks and examples; captured parent POMs missing from the original warm cache |
 | Official Gradle 9.5.1 wrapper checksum | Matched 497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7 |
 | git diff --check | Passed |
 
