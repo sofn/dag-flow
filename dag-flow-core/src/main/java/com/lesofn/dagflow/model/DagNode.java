@@ -330,8 +330,12 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         try {
             if (this.instance instanceof BatchCommand) {
                 dispatch(executor, nodeContext.wrap(() -> {
-                    try (Scope ignored = nodeSpan.makeCurrent()) {
-                        this.batchExecute(context, nodeContext, nodeSpan);
+                    try {
+                        try (Scope ignored = nodeSpan.makeCurrent()) {
+                            this.batchExecute(context, nodeContext, nodeSpan);
+                        }
+                    } catch (Throwable failure) {
+                        failBatch(context, nodeContext, failure);
                     }
                 }));
             } else if (executor != null) {
@@ -369,14 +373,38 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         }
     }
 
+    /** Fail the whole batch, or degrade it when the command defines a fallback. */
+    private void failBatch(C context, Context nodeContext, Throwable error) {
+        // A timeout or cancellation already owns the outcome when stopping.
+        if (stopping.get() || getFuture().isDone()) return;
+        Throwable failure = error instanceof java.util.concurrent.CompletionException && error.getCause() != null
+                ? error.getCause() : error;
+        boolean degrade = !(failure instanceof Error) && !executorClosed()
+                && instance.hasFallback() && fallbackStarted.compareAndSet(false, true);
+        if (degrade) {
+            startFallback(context, nodeContext, failure);
+        } else {
+            getFuture().completeExceptionally(failure);
+        }
+    }
+
+    /** True when the DAG executor or the underlying node pool has already been shut down. */
+    private boolean executorClosed() {
+        if (dagFlowExecutor != null && dagFlowExecutor.isClosed()) return true;
+        return getExecutor() instanceof java.util.concurrent.ExecutorService service && service.isShutdown();
+    }
+
     /** A bounded executor may reject submissions; degrade instead of failing when a fallback exists. */
     @SuppressWarnings("unchecked")
     private void handleRejection(C context, Context nodeContext, Throwable rejection,
                                  CompletableFuture<?> target, boolean allowFallback) {
-        if (target.isDone()) return;
-        if (allowFallback && instance != null && !stopping.get()
+        // While stopping, a timeout or cancellation already owns the outcome of this node.
+        if (target.isDone() || stopping.get()) return;
+        // Rejection by a closed executor is misuse or shutdown, not overload: report it.
+        if (allowFallback && !executorClosed() && instance != null
                 && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
             if (!fallbackStarted.compareAndSet(false, true)) return;
+            log.warn("DagFlow node [{}] rejected by its executor, running fallback", name, rejection);
             stopping.set(true);
             startFallback(context, nodeContext, rejection);
             return;
@@ -547,7 +575,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
                     if (getFuture().isDone() || stopping.get()) return;
                     if (strategy.isAll() && error == null) finishBatch(items, nodeSpan);
                     else if (!strategy.isAll() && items.stream().filter(item -> !item.getRight().isCompletedExceptionally()).count() >= strategy.getRequiredCount()) finishBatch(items, nodeSpan);
-                    else getFuture().completeExceptionally(error != null ? error : new IllegalStateException("Insufficient successful batch items"));
+                    else failBatch(context, nodeContext, error != null ? error : new IllegalStateException("Insufficient successful batch items"));
                 });
         for (Pair<P, CompletableFuture<R>> item : items) {
             if (getFuture().isDone() || stopping.get()) break;

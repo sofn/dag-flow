@@ -45,6 +45,9 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      */
     protected DagFlowExecutor dagFlowExecutor = DagFlowExecutor.defaultExecutor();
 
+    /** False when the executor came from the caller, who may share it and must close it. */
+    private boolean ownsExecutor = true;
+
     /**
      * DAG / 节点超时，0 表示不设置超时
      */
@@ -320,7 +323,10 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * 配置当前 DAG 使用的共享执行器
      */
     public JobBuilder<C> executor(DagFlowExecutor executor) {
-        if (this.dagFlowExecutor != executor) close();
+        if (this.dagFlowExecutor != executor) {
+            close();
+            ownsExecutor = false;
+        }
         this.dagFlowExecutor = executor;
         return this;
     }
@@ -338,6 +344,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      */
     public JobBuilder<C> useVirtualThreads() {
         close();
+        ownsExecutor = true;
         this.dagFlowExecutor = DagFlowExecutor.virtualThreads();
         return this;
     }
@@ -398,12 +405,12 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
     }
 
     /**
-     * 关闭当前 Builder 拥有的执行器。用户通过 {@link #executor(DagFlowExecutor)} 传入的自定义执行器
-     * 仅会关闭其中由 dag-flow 自行创建的线程池。
+     * 关闭当前 Builder 拥有的执行器。用户通过 {@link #executor(DagFlowExecutor)} 传入的执行器
+     * 可能被多个 Builder 共享，由传入方负责关闭；此处只取消本 Builder 正在进行的执行。
      */
     @Override
     public void close() {
-        if (dagFlowExecutor != null) {
+        if (ownsExecutor && dagFlowExecutor != null) {
             // Without active runs only abandoned work can remain, so there is nothing to wait for.
             dagFlowExecutor.close(activeRunners.isEmpty() ? 0 : 5, TimeUnit.SECONDS);
         }

@@ -146,6 +146,10 @@ public class DagFlowExecutor implements AutoCloseable {
         return scheduler;
     }
 
+    public synchronized boolean isClosed() {
+        return closed;
+    }
+
     @Override
     public void close() {
         close(5, TimeUnit.SECONDS);
