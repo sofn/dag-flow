@@ -11,7 +11,10 @@ allprojects {
 
 subprojects {
     apply(plugin = "java-library")
-    apply(plugin = "maven-publish")
+    // Examples are runnable demonstrations, not a published library artifact.
+    if (project.name != "dag-flow-examples") {
+        apply(plugin = "maven-publish")
+    }
     apply(plugin = "groovy")
     apply(plugin = "jacoco")
     apply(plugin = "checkstyle")
@@ -86,17 +89,19 @@ subprojects {
 }
 
 subprojects {
-    configure<PublishingExtension> {
-        publications {
-            create<MavenPublication>("mavenJava") { from(components["java"]) }
-        }
-        providers.gradleProperty("dagflowRepositoryUrl").orNull?.let { repositoryUrl ->
-            repositories {
-                maven {
-                    url = uri(repositoryUrl)
-                    credentials {
-                        username = providers.environmentVariable("DAGFLOW_REPOSITORY_USERNAME").orNull
-                        password = providers.environmentVariable("DAGFLOW_REPOSITORY_PASSWORD").orNull
+    if (project.name != "dag-flow-examples") {
+        configure<PublishingExtension> {
+            publications {
+                create<MavenPublication>("mavenJava") { from(components["java"]) }
+            }
+            providers.gradleProperty("dagflowRepositoryUrl").orNull?.let { repositoryUrl ->
+                repositories {
+                    maven {
+                        url = uri(repositoryUrl)
+                        credentials {
+                            username = providers.environmentVariable("DAGFLOW_REPOSITORY_USERNAME").orNull
+                            password = providers.environmentVariable("DAGFLOW_REPOSITORY_PASSWORD").orNull
+                        }
                     }
                 }
             }
