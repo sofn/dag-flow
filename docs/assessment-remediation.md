@@ -112,3 +112,11 @@ The review of `4eaf180` identified two remaining lifecycle races:
 | 2: batch failure racing with timeout discards a running fallback | A batch failure that loses the fallback-start compare-and-set returns immediately, preserving the result of the already-running fallback. Errors, closed executors and failures without fallback still complete exceptionally. |
 
 `ExecutorCloseSpec` uses latches and executor queues to exercise retry waits, discarded work and shutdown boundaries. `BatchFallbackRaceSpec` controls the failure/timeout ordering to verify that the winning fallback result survives without probabilistic stress loops. Both READMEs document direct shared-executor shutdown.
+
+## Additional timeout race follow-up
+
+A further review of `7ca465c` found that an ordinary node failure could overwrite a timeout fallback when a slow `retryWhen` predicate returned false after the timeout had taken ownership. This race predates the review fixes.
+
+After evaluating retry eligibility, `attemptExecute` rechecks completion and stopping before choosing failure fallback. The fallback branch then uses the existing fallback-start compare-and-set, so a timeout winning after that check causes the failure path to return instead of completing the node exceptionally.
+
+`NodeFallbackRaceSpec` covers both async and calculation commands with a blocked retry predicate, a held timeout fallback and a worker sentinel. It verifies that the node stays pending until the timeout fallback returns, receives the original `TimeoutException` and runs neither an extra fallback nor a retry.

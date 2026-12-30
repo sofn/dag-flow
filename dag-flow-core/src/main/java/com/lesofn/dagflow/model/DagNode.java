@@ -520,9 +520,12 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
                 return;
             }
 
+            // A retry predicate may outlive the attempt: preserve timeout or cancellation ownership.
+            if (future.isDone() || stopping.get()) return;
+
             // All retries exhausted — try fallback
             Throwable finalException = failure;
-            if (!(failure instanceof Error) && !stopping.get() && allowFallback && instance != null && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
+            if (!(failure instanceof Error) && allowFallback && instance != null && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
                 if (!fallbackStarted.compareAndSet(false, true)) return;
                 try {
                     R fallbackResult = ((DagFlowCommand<C, R>) instance).fallback(context, failure);
