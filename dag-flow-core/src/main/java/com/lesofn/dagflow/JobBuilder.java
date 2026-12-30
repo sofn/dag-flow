@@ -33,6 +33,8 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
 
     protected DagNode<C, ?> currentNode;
 
+    private final java.util.Set<JobRunner<C>> activeRunners = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     /**
      * 全局执行器覆盖，用于虚拟线程等场景
      */
@@ -387,7 +389,12 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         if (effectiveDagTimeout == null && this.timeoutMillis > 0) {
             effectiveDagTimeout = Duration.ofMillis(this.timeoutMillis);
         }
-        return runner.run(context, snapshot, this.replayEnabled, effectiveDagTimeout);
+        activeRunners.add(runner);
+        try {
+            return runner.run(context, snapshot, this.replayEnabled, effectiveDagTimeout);
+        } finally {
+            activeRunners.remove(runner);
+        }
     }
 
     /**
@@ -399,6 +406,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         if (dagFlowExecutor != null) {
             dagFlowExecutor.close();
         }
+        activeRunners.forEach(JobRunner::cancel);
     }
 
 }

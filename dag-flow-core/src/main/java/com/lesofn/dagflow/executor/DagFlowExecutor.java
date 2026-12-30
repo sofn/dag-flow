@@ -65,8 +65,8 @@ public class DagFlowExecutor implements AutoCloseable {
     private static ExecutorService createDefaultAsyncExecutor() {
         int processors = Runtime.getRuntime().availableProcessors();
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
-                processors * 2, processors * 8, 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(Math.max(1024, processors * 16)),
+                processors * 8, processors * 8, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
                 Thread.ofPlatform().daemon(true).name("dagflow_async-", 0).factory(),
                 new ThreadPoolExecutor.AbortPolicy());
         pool.allowCoreThreadTimeOut(true);
@@ -77,7 +77,7 @@ public class DagFlowExecutor implements AutoCloseable {
         int processors = Runtime.getRuntime().availableProcessors();
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
                 processors + 1, processors + 1, 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(Math.max(1024, processors * 4)),
+                new LinkedBlockingQueue<>(),
                 Thread.ofPlatform().daemon(true).name("dagflow_calc-", 0).factory(),
                 new ThreadPoolExecutor.AbortPolicy());
         pool.allowCoreThreadTimeOut(true);
@@ -90,7 +90,7 @@ public class DagFlowExecutor implements AutoCloseable {
         // Fixed-size pool starts threads on demand.
         ThreadPoolExecutor pool = new ThreadPoolExecutor(
                 poolSize, poolSize, 60L, TimeUnit.SECONDS,
-                new LinkedBlockingQueue<>(Math.max(1024, processors * 4)),
+                new LinkedBlockingQueue<>(),
                 Thread.ofPlatform().daemon(true).name("dagflow_sync-", 0).factory(),
                 new ThreadPoolExecutor.AbortPolicy());
         pool.allowCoreThreadTimeOut(true);

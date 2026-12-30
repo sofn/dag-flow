@@ -69,7 +69,7 @@ public class DagFlowReplayCollector {
         NodeEntry entry = entries.get(nodeName);
         if (entry != null && entry.endNanos == 0) {
             entry.endNanos = System.nanoTime();
-            entry.success = state == com.lesofn.dagflow.model.NodeState.SUCCESS;
+            entry.success = state == com.lesofn.dagflow.model.NodeState.SUCCESS || state == com.lesofn.dagflow.model.NodeState.SKIPPED;
             entry.state = state;
             entry.errorMessage = error != null ? error.getMessage() : null;
         }
