@@ -379,12 +379,10 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         if (stopping.get() || getFuture().isDone()) return;
         Throwable failure = error instanceof java.util.concurrent.CompletionException && error.getCause() != null
                 ? error.getCause() : error;
-        boolean degrade = !(failure instanceof Error) && !executorClosed()
-                && instance.hasFallback() && fallbackStarted.compareAndSet(false, true);
-        if (degrade) {
-            startFallback(context, nodeContext, failure);
-        } else {
+        if (failure instanceof Error || executorClosed() || !instance.hasFallback()) {
             getFuture().completeExceptionally(failure);
+        } else if (fallbackStarted.compareAndSet(false, true)) {
+            startFallback(context, nodeContext, failure);
         }
     }
 
