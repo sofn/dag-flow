@@ -51,21 +51,42 @@ class AssessmentRegressionSpec extends Specification {
 
     def 'DAG timeout interrupts work and prevents dependent side effects'() {
         given:
+        def started = new CountDownLatch(1)
+        def release = new CountDownLatch(1)
         def interrupted = new CountDownLatch(1)
         def paid = new AtomicBoolean()
-        def builder = new JobBuilder<Ctx>().useVirtualThreads().dagTimeout(Duration.ofMillis(100))
+        def builder = new JobBuilder<Ctx>().useVirtualThreads().dagTimeout(Duration.ofSeconds(3))
         builder.node('slow', { Ctx c ->
-            try { Thread.sleep(5000) } catch (InterruptedException e) { interrupted.countDown(); throw e }
+            started.countDown()
+            try {
+                release.await()
+            } catch (InterruptedException e) {
+                interrupted.countDown()
+                Thread.currentThread().interrupt()
+                throw e
+            }
             1
         } as Function).node('pay', { Ctx c -> paid.set(true); 1 } as Function).depend('slow')
+        def worker = Executors.newSingleThreadExecutor()
+        def running = worker.submit({ -> builder.run(new Ctx()) } as Callable)
+        // Only running work must be interrupted; a deadline may cancel an unstarted task.
+        assert started.await(2, TimeUnit.SECONDS)
+
         when:
-        builder.run(new Ctx())
+        running.get(5, TimeUnit.SECONDS)
+
         then:
-        thrown(ExecutionException)
+        def failure = thrown(ExecutionException)
+        failure.cause instanceof ExecutionException
+        failure.cause.cause instanceof TimeoutException
         interrupted.await(2, TimeUnit.SECONDS)
         !paid.get()
+
         cleanup:
+        running?.cancel(true)
+        release.countDown()
         builder.close()
+        worker.shutdownNow()
     }
 
     def 'duplicate lambda names fail at registration'() {

@@ -134,4 +134,6 @@ The final review of `eb7909f` found four nonblocking integration and cancellatio
 
 `FailFastCancellationSpec` verifies default and fail-fast cancellation with RETHROW and IGNORE. `NodeTaskInterruptSpec` controls the runner-publication boundary and verifies pre-cancelled caller interrupt preservation. [Release notes](release-notes.md) record executor ownership, unbounded queues, resilience-node scheduling and initial rollout guidance.
 
+The DAG timeout interruption regression waits for business-task startup and holds the task active with a latch before checking interruption, exception wrapping and downstream side effects.
+
 The report's longer-term recommendations remain follow-up work: add periodic randomized DAG combinations and consolidate node terminal state into one atomic state.
