@@ -7,7 +7,7 @@ The 2026-12-28 assessment of master `3913376` is the baseline. This change prese
 | P0-1: Error, batch parameter failure and rejected dependent submissions hang | Catch Throwable at dispatch/start boundaries and complete the node future; execute batch preparation on the node executor. Error is never retried or passed to fallback. Regression tests cover all three failure paths. |
 | P0-2: executor accumulation | Create isolated pools on first use, remove prestarting, close replaced configurations, reclaim idle scheduler threads, cancel pending timer tasks and close builders in documentation and benchmarks. A regression runs 200 closed builders and checks owned thread counts. |
 | P0-3: constructor cache race | Use ClassValue for thread-safe constructor lookup without preventing class unloading. Concurrent first registration is covered. |
-| P0-4: timeout and cancellation | Track interruptible FutureTask handles and explicit node states; start the DAG deadline before submissions; cancel waiting nodes, running work and scheduled retries; run timeout fallback on the node executor. ANY/AT_LEAST_N interrupt unfinished batch items. Expose cancellation through the execution context and runner. Default executors use a queue capacity of at least 1024 and reject overload instead of blocking the submitting thread. |
+| P0-4: timeout and cancellation | Track interruptible FutureTask handles and explicit node states; start the DAG deadline before submissions; cancel waiting nodes, running work and scheduled retries; run timeout fallback on a virtual thread so a saturated pool cannot delay it. ANY/AT_LEAST_N interrupt unfinished batch items. Expose cancellation through the execution context and runner; cancelling a task never interrupts the calling thread when it runs there. Default executors use unbounded queues with the I/O core pool at full size, so overload is absorbed instead of rejecting large batches. Closing a builder cancels active runners waiting for retries. |
 | P1-1: serialized retries and lost trace context | Scheduler only dispatches to the original executor, with captured OpenTelemetry context. Concurrent blocking retries are covered. |
 | P1-2 / P1-3: Sentinel exceptions | Report business failures with Tracer.traceEntry; remove jOOL exception wrappers so fallback receives the original BlockException. A regression verifies exception-count circuit breaking and the fallback exception type. |
 | P1-4: resilience nodes ignore virtual threads | All three resilience commands implement AsyncCommand. This intentionally changes their default pool from sync to async. |
@@ -48,3 +48,21 @@ The default failure policy continues to wait for other nodes; applications can s
 | git diff --check | Passed |
 
 CI repeats the final tree's build, tests, benchmark and examples on Java 21 and 25 and uploads reports. The private publication mechanism is validated locally; an operational repository URL and credentials are deliberately supplied by deployment configuration.
+
+## Review follow-up
+
+The PR review of `fb64798` found that the new cancellation machinery and pool policy introduced regressions that the virtual-thread-only tests did not cover. This tree fixes them:
+
+| Review item | Fix |
+| --- | --- |
+| 1: caller thread interrupted | Node tasks record their runner thread and cancel without interruption when stopping from that same thread. |
+| 2: close() hangs pending retries | The builder tracks active runners and cancels them after closing its pools. |
+| 3: reduced concurrency and rejected large batches | I/O core pool is CPU × 8 with idle-thread reclaim, and queues are unbounded; the overload tradeoff is memory instead of explicit rejection. Supply a bounded pool via `DagFlowExecutor.custom(...)` when backpressure is required. |
+| 4: delayed timeout fallback on a saturated pool | Fallback runs on a virtual thread instead of the saturated node pool. |
+| 5: batch timeout loses TimeoutException and fallback | The batch aggregation callback returns immediately while the node is stopping. |
+| 6: retries lose trace context | The captured OpenTelemetry context wraps the task submitted to the execution thread, not the scheduler task. |
+| 7: DAG timeout blocked by a same-thread downstream node | `completeAttempt` only checks state under the lock and completes the future outside it. |
+| 9: skipped nodes shown as failed | `SKIPPED` is a successful state in replay records. |
+| 13: quadratic task registration | Node tasks, scheduled tasks and batch children use `ConcurrentLinkedQueue` instead of `CopyOnWriteArrayList`. |
+
+`CancellationPlatformSpec` adds coverage on default platform pools, user-supplied pools, same-thread executors and saturated `CallerRunsPolicy` pools for interruption, cancellation, fail-fast, timeout fallback, retries, batch timeouts, builder shutdown and large batches. The two READMEs and this document now describe the unbounded-queue policy consistently.

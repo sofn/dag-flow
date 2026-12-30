@@ -30,7 +30,7 @@
 - **Spring Cloud Circuit Breaker 集成** — `dag-flow-spring-cloud-circuitbreaker` 模块包装 Spring Cloud `CircuitBreaker` 抽象
 - **Spring Boot Starter** — `dag-flow-spring-boot-starter` 自动配置 dag-flow 引擎，`dependSpringBean()` 开箱即用
 - **虚拟线程** — `useVirtualThreads()` 启用 Java 21 虚拟线程，所有非 SyncCommand 节点在虚拟线程上执行；传统线程池作为默认模式保留
-- **智能线程池** — I/O 池（2x–8x 核心数）和 CPU 池（核心数+1），拒绝策略为 `CallerRunsPolicy`
+- **智能线程池** — I/O 池（8x 核心数）和 CPU 池（核心数+1），使用无界队列
 - **OpenTelemetry 链路追踪** — 内置 `opentelemetry-api` 分布式追踪；每次 DAG 执行创建根 Span，每个节点创建子 Span，批量子任务各自创建 Span — 无 SDK 时为 no-op，零开销
 - **Replay 执行回放** — `enableReplay()` 记录每个节点的开始/结束时间；支持文本甘特图和瀑布流时间线打印；Spring Boot Web UI 位于 `/dagflow/replay`，可配置 LRU 缓存条数
 - **条件执行** — `dependIf()` / `dependIfNot()` 支持运行时分支选择；重载版本可直接使用依赖节点的返回值作为条件
@@ -186,10 +186,10 @@ DagFlowCommand<C, R>                  // 基础接口: R run(C context)
 
 | 线程池 | 核心线程数 | 最大线程数 | 队列容量 | 适用场景 |
 |---|---|---|---|---|
-| **Async (I/O)** | CPU × 2 | CPU × 8 | CPU × 16 | 网络调用、数据库查询、文件 I/O |
-| **Calc (CPU)** | CPU + 1 | CPU + 1 | CPU × 4 | 计算、转换、聚合 |
+| **Async (I/O)** | CPU × 8 | CPU × 8 | 无界 | 网络调用、数据库查询、文件 I/O |
+| **Calc (CPU)** | CPU + 1 | CPU + 1 | 无界 | 计算、转换、聚合 |
 
-两个线程池均使用 `CallerRunsPolicy` 作为拒绝策略。
+线程池首次使用时按需创建守护线程，空闲 60 秒后回收；I/O 池直接以完整核心线程数启动，避免 I/O 节点在较小的核心池后排队。队列无界：过载时排队并占用内存，而不是拒绝任务，因此大批量不会因 `RejectedExecutionException` 失败。如需显式背压，请通过 `DagFlowExecutor.custom(...)` 提供有界线程池；其 `AbortPolicy` 仅在关闭后拒绝提交。
 
 ## 进阶用法
 
@@ -718,7 +718,7 @@ dag-flow/
 
 ## 执行语义与资源管理
 
-复用配置完成的 `JobBuilder` 处理并发请求，并在应用关闭时调用 `close()`；单次执行使用 try-with-resources。默认线程池首次使用时创建，替换时关闭旧配置，外部传入的池由调用方管理。队列满时节点以 `RejectedExecutionException` 失败。
+复用配置完成的 `JobBuilder` 处理并发请求，并在应用关闭时调用 `close()`；单次执行使用 try-with-resources。默认线程池首次使用时创建，替换时关闭旧配置，外部传入的池由调用方管理。默认池使用无界队列，多余任务排队而非拒绝；需要背压时请传入有界线程池。关闭 Builder 会关闭自有线程池并取消正在执行（含等待重试）的任务，避免停机时请求线程卡住。节点取消不会中断正在其上执行任务的调用线程（同线程执行器或已满的 `CallerRunsPolicy` 线程池）；超时降级在虚拟线程上运行，不会卡在已满的线程池队列中。
 
 DAG 超时从根节点提交前计时，超时和取消阻止下游节点及重试启动，并中断已提交任务。ANY / AT_LEAST_N 达到所需成功数后中断其余批任务。中断需要客户端配合，不响应中断的客户端必须自行设置请求超时。节点超时调用 fallback，回放仍记录 TIMEOUT，追踪仍记录错误。默认等待其他节点，`failFast(true)` 可开启快速失败。
 

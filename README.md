@@ -30,7 +30,7 @@ Simplify multi-threaded task orchestration — declare dependencies, and the fra
 - **Spring Cloud Circuit Breaker integration** — `dag-flow-spring-cloud-circuitbreaker` module wraps nodes with Spring Cloud `CircuitBreaker` abstraction
 - **Spring Boot Starter** — `dag-flow-spring-boot-starter` auto-configures dag-flow engine; `dependSpringBean()` works out of the box
 - **Virtual threads** — `useVirtualThreads()` enables Java 21 virtual threads for all non-sync nodes; traditional thread pools remain the default
-- **Smart thread pools** — I/O pool (2x–8x cores) and CPU pool (cores+1) with `CallerRunsPolicy`
+- **Smart thread pools** — I/O pool (8x cores) and CPU pool (cores+1) with unbounded queues
 - **OpenTelemetry tracing** — Built-in distributed tracing via `opentelemetry-api`; creates root span per DAG run, child spans per node, and batch-item spans — no-op when SDK is absent
 - **Replay profiling** — `enableReplay()` records per-node start/end timing; print text-based Gantt charts and waterfall timelines; Spring Boot web UI at `/dagflow/replay` with configurable LRU cache
 - **Node timeout** — Per-node and DAG-level timeout support via `CompletableFuture.orTimeout()`; declare via builder `.timeout()` or command `timeout()` method
@@ -188,10 +188,10 @@ Extensions (SyncCommand-based):
 
 | Pool | Core | Max | Queue | Use Case |
 |---|---|---|---|---|
-| **Async (I/O)** | CPU × 2 | CPU × 8 | CPU × 16 | Network calls, DB queries, file I/O |
-| **Calc (CPU)** | CPU + 1 | CPU + 1 | CPU × 4 | Computation, transformation, aggregation |
+| **Async (I/O)** | CPU × 8 | CPU × 8 | Unbounded | Network calls, DB queries, file I/O |
+| **Calc (CPU)** | CPU + 1 | CPU + 1 | Unbounded | Computation, transformation, aggregation |
 
-Both pools use `CallerRunsPolicy` as the rejection handler.
+Pools are created on first use with daemon threads that retire after 60s idle; the I/O pool starts at full core size so I/O nodes do not queue behind a small core pool. Queues are unbounded: overload is absorbed as queued work and memory rather than rejected, so a large batch does not fail with `RejectedExecutionException`. For explicit backpressure, supply a bounded pool through `DagFlowExecutor.custom(...)`; its `AbortPolicy` rejects submissions after shutdown.
 
 ## Advanced Usage
 
@@ -857,7 +857,7 @@ Run benchmarks yourself:
 
 ## Execution lifecycle and ownership
 
-Reuse a configured `JobBuilder` for concurrent requests and close it when the application stops, or use try-with-resources for one execution. Owned pools are created on first use; replacing them closes the previous configuration. Caller-supplied pools remain caller-owned. Default bounded pools reject excess submissions with `RejectedExecutionException`, which completes the node exceptionally rather than running blocking work on the submitting thread.
+Reuse a configured `JobBuilder` for concurrent requests and close it when the application stops, or use try-with-resources for one execution. Owned pools are created on first use; replacing them closes the previous configuration. Caller-supplied pools remain caller-owned. Default pools use unbounded queues, so excess submissions queue instead of being rejected; use a bounded caller-supplied pool when backpressure is required. Closing a builder shuts down its owned pools and cancels in-flight runs, including those waiting for a retry, so shutdown does not leave request threads blocked. Node cancellation never interrupts the calling thread when work runs on it (same-thread executors or a saturated `CallerRunsPolicy` pool); timeout fallbacks run on a virtual thread so they are not stuck behind a saturated pool.
 
 DAG timeout starts before root submission. Timeout and cancellation prevent further dependent nodes and retries from starting and interrupt submitted work. `BatchStrategy.ANY` and `AT_LEAST_N` interrupt remaining items after the required successes. Interruption is cooperative: configure request deadlines on clients that do not respond to interruption. Node timeout invokes the configured fallback; the replay state remains `TIMEOUT` and its span records an error, even if fallback returns a value. `failFast(true)` cancels other nodes on failure; the default waits for all nodes.
 
