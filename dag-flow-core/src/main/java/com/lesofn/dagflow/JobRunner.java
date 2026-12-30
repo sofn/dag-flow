@@ -126,7 +126,10 @@ public class JobRunner<C extends DagFlowContext> {
             CompletableFuture<Void> allFuture = CompletableFuture.allOf(this.futureMap.values().toArray(new CompletableFuture[]{}));
             if (failFast) {
                 nodes.forEach(node -> node.getFuture().whenComplete((v, error) -> {
-                    if (error != null && allFuture.completeExceptionally(error)) nodes.forEach(DagNode::cancel);
+                    // Preserve get()'s ExecutionException contract for cancelled nodes as well.
+                    Throwable failure = error instanceof java.util.concurrent.CancellationException
+                            ? new java.util.concurrent.CompletionException(error) : error;
+                    if (error != null && allFuture.completeExceptionally(failure)) nodes.forEach(DagNode::cancel);
                 }));
             }
             if (dagTimeout != null) {

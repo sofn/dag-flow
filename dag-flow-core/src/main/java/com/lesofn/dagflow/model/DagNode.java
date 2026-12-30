@@ -146,19 +146,20 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         NodeTask(Runnable work) { super(work, null); }
 
         @Override public void run() {
+            boolean pending = !isDone();
             runner = Thread.currentThread();
             try { super.run(); }
             finally {
                 runner = null;
                 // The task may run on a caller-owned thread: do not leak our own interrupt into it.
-                if (interruptSent && isCancelled()) Thread.interrupted();
+                if (pending && interruptSent && isCancelled()) Thread.interrupted();
             }
         }
 
         void stop() {
-            Thread active = runner;
-            boolean interrupt = active != Thread.currentThread();
-            if (active != null && interrupt) interruptSent = true;
+            boolean interrupt = runner != Thread.currentThread();
+            // The task may start between this check and cancel, so record the interrupt unconditionally.
+            if (interrupt) interruptSent = true;
             cancel(interrupt);
         }
     }
