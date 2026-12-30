@@ -1,4 +1,4 @@
 dependencies {
     api(project(":dag-flow-core"))
-    implementation("com.alibaba.csp:sentinel-core:1.8.8")
+    api("com.alibaba.csp:sentinel-core:1.8.8")
 }
