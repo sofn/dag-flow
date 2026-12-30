@@ -9,6 +9,7 @@ import io.github.resilience4j.retry.Retry;
 import io.github.resilience4j.timelimiter.TimeLimiter;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.context.Context;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -95,7 +96,8 @@ public class Resilience4jCommand<C extends DagFlowContext, R> implements AsyncCo
         if (timeLimiter != null && timeLimiterExecutor != null) {
             Supplier<R> finalSupplier = supplier;
             // A real Future is needed here: cancelling a CompletableFuture does not interrupt its task.
-            Future<R> call = timeLimiterExecutor.submit(finalSupplier::get);
+            java.util.concurrent.Callable<R> wrapped = Context.current().wrap(finalSupplier::get);
+            Future<R> call = timeLimiterExecutor.submit(wrapped);
             try {
                 return timeLimiter.executeFutureSupplier(() -> call);
             } catch (InterruptedException e) {
