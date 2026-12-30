@@ -147,20 +147,29 @@ public class DagFlowExecutor implements AutoCloseable {
     }
 
     @Override
-    public synchronized void close() {
-        closed = true;
-        for (ExecutorService executor : ownedExecutors) {
-            if (executor == null || executor.isShutdown()) {
-                continue;
-            }
-            executor.shutdown();
+    public void close() {
+        close(5, TimeUnit.SECONDS);
+    }
+
+    /** Shut down owned pools, waiting at most the given time in total for running work. */
+    public void close(long timeout, TimeUnit unit) {
+        List<ExecutorService> closing;
+        synchronized (this) {
+            closed = true;
+            closing = ownedExecutors.stream().filter(executor -> !executor.isShutdown()).toList();
+            closing.forEach(ExecutorService::shutdown);
+        }
+        // Wait outside the lock: running work may still ask this instance for an executor.
+        long deadline = System.nanoTime() + unit.toNanos(timeout);
+        for (ExecutorService executor : closing) {
             try {
-                if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
+                if (!executor.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
                     executor.shutdownNow();
                 }
             } catch (InterruptedException e) {
-                executor.shutdownNow();
+                closing.forEach(ExecutorService::shutdownNow);
                 Thread.currentThread().interrupt();
+                return;
             }
         }
     }

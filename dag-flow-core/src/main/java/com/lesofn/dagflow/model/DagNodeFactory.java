@@ -271,6 +271,7 @@ public class DagNodeFactory<C extends DagFlowContext> {
     public void removeNode(String nodeName) {
         DagNode<C, ?> removed = nodeNameMap.remove(nodeName);
         if (removed != null) {
+            firstClassNodeMap.values().remove(removed);
             // 清除其他节点对被移除节点的依赖引用
             for (DagNode<C, ?> node : nodeNameMap.values()) {
                 node.getDepends().remove(removed);

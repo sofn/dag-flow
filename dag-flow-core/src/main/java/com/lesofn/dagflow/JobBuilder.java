@@ -320,7 +320,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * 配置当前 DAG 使用的共享执行器
      */
     public JobBuilder<C> executor(DagFlowExecutor executor) {
-        if (this.dagFlowExecutor != executor) this.dagFlowExecutor.close();
+        if (this.dagFlowExecutor != executor) close();
         this.dagFlowExecutor = executor;
         return this;
     }
@@ -337,7 +337,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * 启用虚拟线程执行器 (Java 21+)，所有非 SyncCommand 节点将在虚拟线程上执行
      */
     public JobBuilder<C> useVirtualThreads() {
-        this.dagFlowExecutor.close();
+        close();
         this.dagFlowExecutor = DagFlowExecutor.virtualThreads();
         return this;
     }
@@ -404,7 +404,8 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
     @Override
     public void close() {
         if (dagFlowExecutor != null) {
-            dagFlowExecutor.close();
+            // Without active runs only abandoned work can remain, so there is nothing to wait for.
+            dagFlowExecutor.close(activeRunners.isEmpty() ? 0 : 5, TimeUnit.SECONDS);
         }
         activeRunners.forEach(JobRunner::cancel);
     }

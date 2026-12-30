@@ -41,9 +41,13 @@ public class JobRunner<C extends DagFlowContext> {
     private DagFlowErrorHandler<C> errorHandler;
     private boolean failFast;
     private volatile Collection<DagNode<C, ?>> runningNodes = java.util.List.of();
+    private volatile boolean cancelled;
 
     /** Interrupt submitted work and prevent waiting nodes from starting. */
-    public void cancel() { runningNodes.forEach(DagNode::cancel); }
+    public void cancel() {
+        cancelled = true;
+        runningNodes.forEach(DagNode::cancel);
+    }
 
     void setFailFast(boolean enabled) { failFast = enabled; }
 
@@ -71,8 +75,6 @@ public class JobRunner<C extends DagFlowContext> {
         if (hasCycle) {
             throw new DagFlowCycleException("Cycle detected in DAG nodes");
         }
-
-        this.runningNodes = nodes;
 
         // Replay collector (null when disabled — zero overhead)
         DagFlowReplayCollector collector = replayEnabled ? new DagFlowReplayCollector() : null;
@@ -117,6 +119,9 @@ public class JobRunner<C extends DagFlowContext> {
                 }
             }
 
+            // Publish only after every future exists; a cancel that arrived earlier is applied here.
+            this.runningNodes = nodes;
+            if (cancelled) cancel();
             context.setRunner(this);
             CompletableFuture<Void> allFuture = CompletableFuture.allOf(this.futureMap.values().toArray(new CompletableFuture[]{}));
             if (failFast) {

@@ -137,19 +137,30 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     private final Queue<java.util.concurrent.Future<?>> scheduledTasks = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final Queue<CompletableFuture<?>> children = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final AtomicBoolean stopping = new AtomicBoolean();
+    private final AtomicBoolean fallbackStarted = new AtomicBoolean();
 
     private static final class NodeTask extends FutureTask<Void> {
         private volatile Thread runner;
+        private volatile boolean interruptSent;
 
         NodeTask(Runnable work) { super(work, null); }
 
         @Override public void run() {
             runner = Thread.currentThread();
             try { super.run(); }
-            finally { runner = null; }
+            finally {
+                runner = null;
+                // The task may run on a caller-owned thread: do not leak our own interrupt into it.
+                if (interruptSent && isCancelled()) Thread.interrupted();
+            }
         }
 
-        void stop() { cancel(runner != Thread.currentThread()); }
+        void stop() {
+            Thread active = runner;
+            boolean interrupt = active != Thread.currentThread();
+            if (active != null && interrupt) interruptSent = true;
+            cancel(interrupt);
+        }
     }
 
     private void dispatch(Executor executor, Runnable runnable) {
@@ -295,6 +306,8 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
                 TimeoutException failure = new TimeoutException("Node timed out: " + name);
                 synchronized (this) {
                     if (completing || getFuture().isDone()) return;
+                    // A fallback already running for a failure is the result we want: let it finish.
+                    if (instance.hasFallback() && !fallbackStarted.compareAndSet(false, true)) return;
                     stopping.set(true);
                     timeoutFailure = failure;
                     state = NodeState.TIMEOUT;
@@ -305,19 +318,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
                     getFuture().completeExceptionally(failure);
                     return;
                 }
-                NodeTask fallbackTask = new NodeTask(nodeContext.wrap(() -> {
-                    try {
-                        if (!getFuture().isDone()) getFuture().complete(instance.fallback(context, failure));
-                    } catch (Throwable fallbackFailure) {
-                        getFuture().completeExceptionally(fallbackFailure);
-                    }
-                }));
-                tasks.add(fallbackTask);
-                try {
-                    Thread.startVirtualThread(fallbackTask);
-                } catch (Throwable rejected) {
-                    getFuture().completeExceptionally(rejected);
-                }
+                startFallback(context, nodeContext, failure);
 
             }, effectiveTimeout.toMillis(), TimeUnit.MILLISECONDS);
             scheduledTasks.add(timeoutTask);
@@ -326,25 +327,61 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
 
         Executor executor = getExecutor();
 
-        if (this.instance instanceof BatchCommand) {
-            dispatch(executor, nodeContext.wrap(() -> {
-                try (Scope ignored = nodeSpan.makeCurrent()) {
-                    this.batchExecute(context, nodeContext, nodeSpan);
-                }
-            }));
-        } else if (executor != null) {
-            dispatch(executor, nodeContext.wrap(() -> {
+        try {
+            if (this.instance instanceof BatchCommand) {
+                dispatch(executor, nodeContext.wrap(() -> {
+                    try (Scope ignored = nodeSpan.makeCurrent()) {
+                        this.batchExecute(context, nodeContext, nodeSpan);
+                    }
+                }));
+            } else if (executor != null) {
+                dispatch(executor, nodeContext.wrap(() -> {
+                    try (Scope ignored = nodeSpan.makeCurrent()) {
+                        this.execute(getFuture(), () -> this.instance.run(context), nodeSpan, context, true);
+                    }
+                }));
+            } else {
                 try (Scope ignored = nodeSpan.makeCurrent()) {
                     this.execute(getFuture(), () -> this.instance.run(context), nodeSpan, context, true);
                 }
-            }));
-        } else {
-            try (Scope ignored = nodeSpan.makeCurrent()) {
-                this.execute(getFuture(), () -> this.instance.run(context), nodeSpan, context, true);
             }
+        } catch (java.util.concurrent.RejectedExecutionException rejection) {
+            handleRejection(context, nodeContext, rejection, getFuture(), true);
         }
 
         return getFuture();
+    }
+
+    /** Run an already-authorized fallback once, off the (possibly saturated) node executor. */
+    private void startFallback(C context, Context nodeContext, Throwable cause) {
+        NodeTask fallbackTask = new NodeTask(nodeContext.wrap(() -> {
+            try {
+                if (!getFuture().isDone()) getFuture().complete(instance.fallback(context, cause));
+            } catch (Throwable fallbackFailure) {
+                getFuture().completeExceptionally(fallbackFailure);
+            }
+        }));
+        tasks.add(fallbackTask);
+        try {
+            Thread.startVirtualThread(fallbackTask);
+        } catch (Throwable rejected) {
+            getFuture().completeExceptionally(rejected);
+        }
+    }
+
+    /** A bounded executor may reject submissions; degrade instead of failing when a fallback exists. */
+    @SuppressWarnings("unchecked")
+    private void handleRejection(C context, Context nodeContext, Throwable rejection,
+                                 CompletableFuture<?> target, boolean allowFallback) {
+        if (target.isDone()) return;
+        if (allowFallback && instance != null && !stopping.get()
+                && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
+            if (!fallbackStarted.compareAndSet(false, true)) return;
+            stopping.set(true);
+            startFallback(context, nodeContext, rejection);
+            return;
+        }
+        target.completeExceptionally(rejection);
     }
 
     /**
@@ -448,7 +485,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
                     try {
                         dispatch(getExecutor(), retryContext.wrap(() -> attemptExecute(future, supplier, span, context, allowFallback, attempt + 1, failure)));
                     } catch (Throwable rejected) {
-                        future.completeExceptionally(rejected);
+                        handleRejection(context, retryContext, rejected, future, allowFallback);
                     }
                 };
                 java.util.concurrent.Future<?> retryTask = getScheduler().schedule(next, delayMillis, TimeUnit.MILLISECONDS);
@@ -460,6 +497,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
             // All retries exhausted — try fallback
             Throwable finalException = failure;
             if (!(failure instanceof Error) && !stopping.get() && allowFallback && instance != null && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
+                if (!fallbackStarted.compareAndSet(false, true)) return;
                 try {
                     R fallbackResult = ((DagFlowCommand<C, R>) instance).fallback(context, failure);
                     future.complete(fallbackResult);
@@ -519,11 +557,15 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
                 else DagFlowTracing.endSpanError(itemSpan, error);
             });
             Context itemContext = nodeContext.with(itemSpan);
-            dispatch(executor, itemContext.wrap(() -> {
-                try (Scope ignored = itemSpan.makeCurrent()) {
-                    attemptExecute(item.getRight(), () -> batchNode.run(context, item.getLeft()), itemSpan, context, false, 0, null);
-                }
-            }));
+            try {
+                dispatch(executor, itemContext.wrap(() -> {
+                    try (Scope ignored = itemSpan.makeCurrent()) {
+                        attemptExecute(item.getRight(), () -> batchNode.run(context, item.getLeft()), itemSpan, context, false, 0, null);
+                    }
+                }));
+            } catch (java.util.concurrent.RejectedExecutionException rejection) {
+                item.getRight().completeExceptionally(rejection);
+            }
         }
     }
 
