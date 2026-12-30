@@ -385,22 +385,28 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         JobRunner<C> runner = new JobRunner<>();
         runner.setErrorHandler(this.errorHandler);
         runner.setFailFast(this.failFast);
+        DagFlowExecutor executor = this.dagFlowExecutor;
         // 创建运行时快照：每次 run 使用独立的 DagNode 实例，避免多线程复用 builder 时共享 future/started 状态
         Collection<DagNode<C, ?>> snapshot = nodeFactory.snapshotNodes();
         snapshot.forEach(node -> {
             node.init();
-            node.setDagFlowExecutor(dagFlowExecutor);
+            node.setDagFlowExecutor(executor);
             node.setExecutorOverride(executorOverride);
         });
         Duration effectiveDagTimeout = this.dagTimeout;
         if (effectiveDagTimeout == null && this.timeoutMillis > 0) {
             effectiveDagTimeout = Duration.ofMillis(this.timeoutMillis);
         }
+        Runnable cancelOnClose = runner::cancel;
         activeRunners.add(runner);
         try {
+            if (executor != null) executor.addCloseAction(cancelOnClose);
             return runner.run(context, snapshot, this.replayEnabled, effectiveDagTimeout);
+        } catch (java.util.concurrent.RejectedExecutionException failure) {
+            throw new ExecutionException(failure);
         } finally {
             activeRunners.remove(runner);
+            if (executor != null) executor.removeCloseAction(cancelOnClose);
         }
     }
 

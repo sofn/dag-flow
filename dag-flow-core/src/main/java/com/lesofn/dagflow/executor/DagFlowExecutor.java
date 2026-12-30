@@ -1,8 +1,12 @@
 package com.lesofn.dagflow.executor;
 
+import lombok.extern.slf4j.Slf4j;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.*;
 
 /**
@@ -12,6 +16,7 @@ import java.util.concurrent.*;
  * avoiding the global mutable static pools used by the legacy
  * {@link DagFlowDefaultExecutor}.
  */
+@Slf4j
 public class DagFlowExecutor implements AutoCloseable {
 
     private ExecutorService asyncExecutor;
@@ -21,6 +26,7 @@ public class DagFlowExecutor implements AutoCloseable {
     private final List<ExecutorService> ownedExecutors;
     private boolean virtual;
     private boolean closed;
+    private final Set<Runnable> closeActions = new HashSet<>();
 
     private DagFlowExecutor(ExecutorService asyncExecutor, ExecutorService calcExecutor,
                             ExecutorService syncExecutor, ScheduledExecutorService scheduler,
@@ -150,30 +156,65 @@ public class DagFlowExecutor implements AutoCloseable {
         return closed;
     }
 
+    /**
+     * Register an action to run after shutdown finishes, including when pending work is discarded.
+     * Actions run outside the executor lock and may be removed when their associated run finishes.
+     *
+     * @throws RejectedExecutionException if shutdown has already started
+     */
+    public synchronized void addCloseAction(Runnable action) {
+        Objects.requireNonNull(action, "action");
+        if (closed) throw new RejectedExecutionException("DagFlowExecutor is closed");
+        closeActions.add(action);
+    }
+
+    /** Remove an action when its associated run no longer needs shutdown notification. */
+    public synchronized void removeCloseAction(Runnable action) {
+        closeActions.remove(action);
+    }
+
     @Override
     public void close() {
         close(5, TimeUnit.SECONDS);
     }
 
-    /** Shut down owned pools, waiting at most the given time in total for running work. */
+    /**
+     * Shut down owned pools, waiting at most the given time in total for running work,
+     * then notify unfinished runs. Concurrent or repeated calls return once shutdown has started.
+     * Caller-supplied pools remain open.
+     */
     public void close(long timeout, TimeUnit unit) {
+        Objects.requireNonNull(unit, "unit");
         List<ExecutorService> closing;
         synchronized (this) {
+            if (closed) return;
             closed = true;
-            closing = ownedExecutors.stream().filter(executor -> !executor.isShutdown()).toList();
-            closing.forEach(ExecutorService::shutdown);
+            closing = List.copyOf(ownedExecutors);
         }
         // Wait outside the lock: running work may still ask this instance for an executor.
         long deadline = System.nanoTime() + unit.toNanos(timeout);
-        for (ExecutorService executor : closing) {
-            try {
+        try {
+            closing.forEach(ExecutorService::shutdown);
+            for (ExecutorService executor : closing) {
                 if (!executor.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
                     executor.shutdownNow();
                 }
-            } catch (InterruptedException e) {
-                closing.forEach(ExecutorService::shutdownNow);
-                Thread.currentThread().interrupt();
-                return;
+            }
+        } catch (InterruptedException e) {
+            closing.forEach(ExecutorService::shutdownNow);
+            Thread.currentThread().interrupt();
+        } finally {
+            List<Runnable> actions;
+            synchronized (this) {
+                actions = List.copyOf(closeActions);
+                closeActions.clear();
+            }
+            for (Runnable action : actions) {
+                try {
+                    action.run();
+                } catch (RuntimeException failure) {
+                    log.warn("DagFlow executor close action failed", failure);
+                }
             }
         }
     }
