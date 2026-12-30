@@ -730,6 +730,20 @@ DynamicDag 复用 JobBuilder 的执行、超时、重试、错误处理和回放
 
 发布命令：`./gradlew publish -PdagflowRepositoryUrl=https://your-repository.example/snapshots`，凭据使用 DAGFLOW_REPOSITORY_USERNAME / DAGFLOW_REPOSITORY_PASSWORD 环境变量；本地集成可用 publishToMavenLocal。本项目未声明 Maven Central 已发布版本。CI 在 Java 21 和 25 执行构建、测试、基准及示例。
 
+依赖版本已锁定。升级依赖时，明确更新所有模块的锁文件：
+
+```bash
+./gradlew \
+    :dag-flow-core:dependencies \
+    :dag-flow-resilience4j:dependencies \
+    :dag-flow-sentinel:dependencies \
+    :dag-flow-spring-cloud-circuitbreaker:dependencies \
+    :dag-flow-spring-boot-starter:dependencies \
+    :dag-flow-examples:dependencies --write-locks
+```
+
+一起审查锁文件与依赖校验元数据的变化。接入时的行为变化见[发布说明](docs/release-notes.md)。
+
 AI 示例使用模拟客户端展示多路召回、合并和主模型超时切换备用模型，不封装模型 SDK。试点评估 P95 延迟、超时后继续调用的数量和线程峰值；长周期 Agent、人工审批和持久化工作流不属于本框架范围。
 
 以下 API 细节与英文文档保持一致：

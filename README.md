@@ -874,7 +874,19 @@ Replay remains available through `context.getReplayRecord()` after `run` throws.
 
 The documented coordinates are available only after publishing; this project does not claim a Maven Central release. Run `./gradlew publish -PdagflowRepositoryUrl=https://your-repository.example/snapshots` with `DAGFLOW_REPOSITORY_USERNAME` and `DAGFLOW_REPOSITORY_PASSWORD`, or `./gradlew publishToMavenLocal` for local integration. The private repository URL and credentials are deployment configuration.
 
-CI builds and tests on Java 21 and 25, runs the real benchmark task and examples, and checks Java style. Dependency versions are locked and Gradle's distribution checksum is verified. Regenerate locks intentionally with `./gradlew dependencies --write-locks`; review lock and verification metadata changes together with dependency upgrades.
+CI builds and tests on Java 21 and 25, runs the real benchmark task and examples, and checks Java style. Dependency versions are locked and Gradle's distribution checksum is verified. Regenerate locks for every module when upgrading dependencies:
+
+```bash
+./gradlew \
+    :dag-flow-core:dependencies \
+    :dag-flow-resilience4j:dependencies \
+    :dag-flow-sentinel:dependencies \
+    :dag-flow-spring-cloud-circuitbreaker:dependencies \
+    :dag-flow-spring-boot-starter:dependencies \
+    :dag-flow-examples:dependencies --write-locks
+```
+
+Review lock and verification metadata changes together with dependency upgrades. See [release notes](docs/release-notes.md) for integration changes.
 
 The benchmark results above are historical measurements, not guarantees. Measure P95 latency, calls continuing after timeout and peak thread count in the intended workload. `AiOrchestrationExample` uses a fake model client to demonstrate retrieval, merging and timeout fallback without a model SDK. Long-lived agents, human approval and durable workflows remain outside this in-process DAG framework.
 

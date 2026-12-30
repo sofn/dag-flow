@@ -120,3 +120,18 @@ A further review of `7ca465c` found that an ordinary node failure could overwrit
 After evaluating retry eligibility, `attemptExecute` rechecks completion and stopping before choosing failure fallback. The fallback branch then uses the existing fallback-start compare-and-set, so a timeout winning after that check causes the failure path to return instead of completing the node exceptionally.
 
 `NodeFallbackRaceSpec` covers both async and calculation commands with a blocked retry predicate, a held timeout fallback and a worker sentinel. It verifies that the node stays pending until the timeout fallback returns, receives the original `TimeoutException` and runs neither an extra fallback nor a retry.
+
+## Final review follow-up
+
+The final review of `eb7909f` found four nonblocking integration and cancellation issues:
+
+| Review item | Fix |
+| --- | --- |
+| 1: published extension examples cannot compile with only the extension dependency | Resilience4j's public decorator libraries and Sentinel's rule library are `api` dependencies. The examples no longer declare those libraries separately, and all module locks are regenerated. Separate consumers compile against each extension published to an isolated local repository, using both Gradle metadata and POM-only resolution. |
+| 2: fail-fast cancellation bypasses the checked exception and error-handler contract | The fail-fast aggregation callback wraps bare `CancellationException` in `CompletionException`, preserving `ExecutionException` and the original cancellation cause for `onError`. |
+| 3: startup cancellation leaks a framework interrupt on a caller thread | `NodeTask.stop()` records cross-thread interruption intent before cancellation even when its wrapper runner has not been published. `run()` remembers whether the task was pending on entry, preserving existing caller interrupts when a pre-cancelled task is invoked later. |
+| 4: the documented root dependency task does not update module locks | Both READMEs list each module's dependency task explicitly in the lock-regeneration command. |
+
+`FailFastCancellationSpec` verifies default and fail-fast cancellation with RETHROW and IGNORE. `NodeTaskInterruptSpec` controls the runner-publication boundary and verifies pre-cancelled caller interrupt preservation. [Release notes](release-notes.md) record executor ownership, unbounded queues, resilience-node scheduling and initial rollout guidance.
+
+The report's longer-term recommendations remain follow-up work: add periodic randomized DAG combinations and consolidate node terminal state into one atomic state.
