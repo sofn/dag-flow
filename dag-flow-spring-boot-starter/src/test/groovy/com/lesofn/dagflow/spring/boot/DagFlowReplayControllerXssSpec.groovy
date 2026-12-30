@@ -75,4 +75,20 @@ class DagFlowReplayControllerXssSpec extends Specification {
         expect:
         controller.detail("missing").statusCode.is4xxClientError()
     }
+    def 'replay links include the servlet context path'() {
+        given:
+        def store = new DagFlowReplayStore(10)
+        store.put(createMaliciousReplay('context-path'))
+        def controller = new DagFlowReplayController(store)
+        def request = new org.springframework.mock.web.MockHttpServletRequest()
+        request.contextPath = '/application'
+        org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+                new org.springframework.web.context.request.ServletRequestAttributes(request))
+        expect:
+        controller.list().contains("href='/application/dagflow/replay/context-path'")
+        controller.detail('context-path').body.contains("href='/application/dagflow/replay'")
+        cleanup:
+        org.springframework.web.context.request.RequestContextHolder.resetRequestAttributes()
+    }
+
 }

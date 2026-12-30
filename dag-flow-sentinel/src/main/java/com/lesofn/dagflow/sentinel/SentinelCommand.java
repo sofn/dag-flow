@@ -3,7 +3,7 @@ package com.lesofn.dagflow.sentinel;
 import com.alibaba.csp.sentinel.Entry;
 import com.alibaba.csp.sentinel.SphU;
 import com.alibaba.csp.sentinel.slots.block.BlockException;
-import com.lesofn.dagflow.api.SyncCommand;
+import com.lesofn.dagflow.api.AsyncCommand;
 import com.lesofn.dagflow.api.context.DagFlowContext;
 
 import java.util.function.BiFunction;
@@ -17,7 +17,7 @@ import java.util.function.BiFunction;
  *
  * @author sofn
  */
-public class SentinelCommand<C extends DagFlowContext, R> implements SyncCommand<C, R> {
+public class SentinelCommand<C extends DagFlowContext, R> implements AsyncCommand<C, R> {
 
     private final String resourceName;
     private final java.util.function.Function<C, R> function;
@@ -42,6 +42,9 @@ public class SentinelCommand<C extends DagFlowContext, R> implements SyncCommand
         try {
             entry = SphU.entry(resourceName);
             return function.apply(context);
+        } catch (RuntimeException | Error failure) {
+            com.alibaba.csp.sentinel.Tracer.traceEntry(failure, entry);
+            throw failure;
         } finally {
             if (entry != null) {
                 entry.exit();

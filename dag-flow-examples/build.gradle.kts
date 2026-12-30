@@ -8,18 +8,14 @@ dependencies {
     implementation(project(":dag-flow-sentinel"))
     implementation(project(":dag-flow-spring-cloud-circuitbreaker"))
 
-    implementation("io.github.resilience4j:resilience4j-circuitbreaker:2.2.0")
-    implementation("io.github.resilience4j:resilience4j-retry:2.2.0")
-    implementation("io.github.resilience4j:resilience4j-timelimiter:2.2.0")
-    implementation("com.alibaba.csp:sentinel-core:1.8.8")
-    implementation("org.springframework:spring-context:7.0.8")
-    implementation("org.springframework.cloud:spring-cloud-commons:4.3.3")
+    implementation("org.springframework:spring-context:7.0.12")
+    implementation("org.springframework.cloud:spring-cloud-commons:5.0.6")
 
     testImplementation(project(":dag-flow-spring-boot-starter"))
-    testImplementation("org.springframework.boot:spring-boot-starter-test:4.1.0") {
+    testImplementation("org.springframework.boot:spring-boot-starter-test:4.1.4") {
         exclude(module = "spring-boot-starter-logging")
     }
-    testImplementation("org.springframework.boot:spring-boot-starter-web:4.1.0") {
+    testImplementation("org.springframework.boot:spring-boot-starter-web:4.1.4") {
         exclude(module = "spring-boot-starter-logging")
     }
 }

@@ -1,0 +1,27 @@
+name: Build and test
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        java: ['21', '25']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew clean build -PdagflowJavaVersion=${{ matrix.java }}
+      - run: ./gradlew :dag-flow-core:benchmark :dag-flow-examples:run -PdagflowJavaVersion=${{ matrix.java }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reports-java-${{ matrix.java }}
+          path: '**/build/reports/'

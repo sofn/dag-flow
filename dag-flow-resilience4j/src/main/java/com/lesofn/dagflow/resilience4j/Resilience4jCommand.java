@@ -1,6 +1,6 @@
 package com.lesofn.dagflow.resilience4j;
 
-import com.lesofn.dagflow.api.SyncCommand;
+import com.lesofn.dagflow.api.AsyncCommand;
 import com.lesofn.dagflow.api.context.DagFlowContext;
 import io.github.resilience4j.bulkhead.Bulkhead;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
@@ -9,10 +9,11 @@ import io.github.resilience4j.retry.Retry;
 import io.github.resilience4j.timelimiter.TimeLimiter;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.context.Context;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -23,7 +24,7 @@ import java.util.function.Supplier;
  *
  * @author sofn
  */
-public class Resilience4jCommand<C extends DagFlowContext, R> implements SyncCommand<C, R> {
+public class Resilience4jCommand<C extends DagFlowContext, R> implements AsyncCommand<C, R> {
 
     public static final AttributeKey<String> ATTR_DECORATORS = AttributeKey.stringKey("dagflow.resilience4j.decorators");
 
@@ -60,6 +61,7 @@ public class Resilience4jCommand<C extends DagFlowContext, R> implements SyncCom
     }
 
     public Resilience4jCommand<C, R> withTimeLimiter(TimeLimiter timeLimiter, ScheduledExecutorService executor) {
+        if (timeLimiter != null && executor == null) throw new IllegalArgumentException("TimeLimiter requires a scheduler");
         this.timeLimiter = timeLimiter;
         this.timeLimiterExecutor = executor;
         return this;
@@ -93,8 +95,15 @@ public class Resilience4jCommand<C extends DagFlowContext, R> implements SyncCom
 
         if (timeLimiter != null && timeLimiterExecutor != null) {
             Supplier<R> finalSupplier = supplier;
-            return timeLimiter.executeFutureSupplier(
-                    () -> CompletableFuture.supplyAsync(finalSupplier, timeLimiterExecutor));
+            // A real Future is needed here: cancelling a CompletableFuture does not interrupt its task.
+            java.util.concurrent.Callable<R> wrapped = Context.current().wrap(finalSupplier::get);
+            Future<R> call = timeLimiterExecutor.submit(wrapped);
+            try {
+                return timeLimiter.executeFutureSupplier(() -> call);
+            } catch (InterruptedException e) {
+                call.cancel(true);
+                throw e;
+            }
         }
 
         return supplier.get();

@@ -22,12 +22,25 @@ public class NodeReplayRecord implements Serializable {
     private final long endOffsetMs;
     private final boolean success;
     private final String errorMessage;
+    private final com.lesofn.dagflow.model.NodeState state;
+
+    public com.lesofn.dagflow.model.NodeState getState() {
+        return state != null ? state : success ? com.lesofn.dagflow.model.NodeState.SUCCESS : com.lesofn.dagflow.model.NodeState.FAILED;
+    }
 
     public NodeReplayRecord(String nodeName, String nodeType, String threadName,
                             List<String> dependencies,
                             long startTimeMs, long endTimeMs,
                             long startOffsetMs, long endOffsetMs,
                             boolean success, String errorMessage) {
+        this(nodeName, nodeType, threadName, dependencies, startTimeMs, endTimeMs, startOffsetMs, endOffsetMs,
+                success, errorMessage, success ? com.lesofn.dagflow.model.NodeState.SUCCESS : com.lesofn.dagflow.model.NodeState.FAILED);
+    }
+
+    public NodeReplayRecord(String nodeName, String nodeType, String threadName, List<String> dependencies,
+                            long startTimeMs, long endTimeMs, long startOffsetMs, long endOffsetMs,
+                            boolean success, String errorMessage, com.lesofn.dagflow.model.NodeState state) {
+        this.state = state;
         this.nodeName = nodeName;
         this.nodeType = nodeType;
         this.threadName = threadName;

@@ -163,6 +163,7 @@ class TracingSpec extends Specification {
 
         def batchItemSpans = spans.findAll { it.name.startsWith("dagflow.batch.") }
         batchItemSpans.size() == 3
+        batchItemSpans.every { it.attributes.get(DagFlowTracing.ATTR_BATCH_PARAM) == null }
         batchItemSpans.every { it.parentSpanId == nodeSpan.spanContext.spanId }
     }
 

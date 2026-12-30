@@ -33,6 +33,8 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
 
     protected DagNode<C, ?> currentNode;
 
+    private final java.util.Set<JobRunner<C>> activeRunners = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     /**
      * 全局执行器覆盖，用于虚拟线程等场景
      */
@@ -42,6 +44,9 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * 当前 DAG 的共享执行器，默认每个 Builder 拥有独立实例
      */
     protected DagFlowExecutor dagFlowExecutor = DagFlowExecutor.defaultExecutor();
+
+    /** False when the executor came from the caller, who may share it and must close it. */
+    private boolean ownsExecutor = true;
 
     /**
      * DAG / 节点超时，0 表示不设置超时
@@ -57,6 +62,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * DAG-level timeout for the entire execution
      */
     protected Duration dagTimeout;
+    protected boolean failFast;
 
     /**
      * Optional DAG-level error handler.
@@ -186,6 +192,12 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return this;
     }
 
+    /** Bind bean dependencies to a specific context when multiple contexts coexist. */
+    public JobBuilder<C> springContext(Object context) {
+        nodeFactory.setSpringContext(java.util.Objects.requireNonNull(context));
+        return this;
+    }
+
     public JobBuilder<C> dependSpringBean(String... depends) {
         if (this.currentNode == null) {
             throw new DagFlowBuildException("please add node");
@@ -209,7 +221,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
             throw new DagFlowBuildException("please add node");
         }
         this.currentNode.addDepend(nodeFactory.findOrCreateByClass(depend));
-        this.currentNode.setCondition(condition);
+        this.currentNode.setCondition(this.currentNode.getCondition() == null ? condition : this.currentNode.getCondition().and(condition));
         return this;
     }
 
@@ -240,10 +252,11 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
             throw new DagFlowBuildException("please add node");
         }
         this.currentNode.addDepend(nodeFactory.findOrCreateByClass(depend));
-        this.currentNode.setCondition(context -> {
+        Predicate<C> predicate = context -> {
             R result = (R) context.getResult(depend);
             return condition.test(context, result);
-        });
+        };
+        this.currentNode.setCondition(this.currentNode.getCondition() == null ? predicate : this.currentNode.getCondition().and(predicate));
         return this;
     }
 
@@ -284,8 +297,23 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         if (this.currentNode == null) {
             throw new DagFlowBuildException("please add node");
         }
+        if (maxRetries < 0 || delay == null || delay.isNegative()) throw new IllegalArgumentException("Invalid retry policy");
         this.currentNode.setMaxRetries(maxRetries);
         this.currentNode.setRetryDelay(delay);
+        return this;
+    }
+
+    /** Retry only selected failures, with optional exponential backoff. */
+    public JobBuilder<C> retry(int maxRetries, Duration delay, Predicate<Throwable> retryWhen, boolean exponentialBackoff) {
+        retry(maxRetries, delay);
+        this.currentNode.setRetryWhen(java.util.Objects.requireNonNull(retryWhen));
+        this.currentNode.setExponentialBackoff(exponentialBackoff);
+        return this;
+    }
+
+    /** Stop remaining nodes as soon as any node fails; default is to wait for all nodes. */
+    public JobBuilder<C> failFast(boolean enabled) {
+        this.failFast = enabled;
         return this;
     }
 
@@ -295,6 +323,10 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * 配置当前 DAG 使用的共享执行器
      */
     public JobBuilder<C> executor(DagFlowExecutor executor) {
+        if (this.dagFlowExecutor != executor) {
+            close();
+            ownsExecutor = false;
+        }
         this.dagFlowExecutor = executor;
         return this;
     }
@@ -311,6 +343,8 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * 启用虚拟线程执行器 (Java 21+)，所有非 SyncCommand 节点将在虚拟线程上执行
      */
     public JobBuilder<C> useVirtualThreads() {
+        close();
+        ownsExecutor = true;
         this.dagFlowExecutor = DagFlowExecutor.virtualThreads();
         return this;
     }
@@ -350,29 +384,43 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
     public JobRunner<C> run(C context) throws ExecutionException, InterruptedException {
         JobRunner<C> runner = new JobRunner<>();
         runner.setErrorHandler(this.errorHandler);
+        runner.setFailFast(this.failFast);
+        DagFlowExecutor executor = this.dagFlowExecutor;
         // 创建运行时快照：每次 run 使用独立的 DagNode 实例，避免多线程复用 builder 时共享 future/started 状态
         Collection<DagNode<C, ?>> snapshot = nodeFactory.snapshotNodes();
         snapshot.forEach(node -> {
             node.init();
-            node.setDagFlowExecutor(dagFlowExecutor);
+            node.setDagFlowExecutor(executor);
             node.setExecutorOverride(executorOverride);
         });
         Duration effectiveDagTimeout = this.dagTimeout;
         if (effectiveDagTimeout == null && this.timeoutMillis > 0) {
             effectiveDagTimeout = Duration.ofMillis(this.timeoutMillis);
         }
-        return runner.run(context, snapshot, this.replayEnabled, effectiveDagTimeout);
+        Runnable cancelOnClose = runner::cancel;
+        activeRunners.add(runner);
+        try {
+            if (executor != null) executor.addCloseAction(cancelOnClose);
+            return runner.run(context, snapshot, this.replayEnabled, effectiveDagTimeout);
+        } catch (java.util.concurrent.RejectedExecutionException failure) {
+            throw new ExecutionException(failure);
+        } finally {
+            activeRunners.remove(runner);
+            if (executor != null) executor.removeCloseAction(cancelOnClose);
+        }
     }
 
     /**
-     * 关闭当前 Builder 拥有的执行器。用户通过 {@link #executor(DagFlowExecutor)} 传入的自定义执行器
-     * 仅会关闭其中由 dag-flow 自行创建的线程池。
+     * 关闭当前 Builder 拥有的执行器。用户通过 {@link #executor(DagFlowExecutor)} 传入的执行器
+     * 可能被多个 Builder 共享，由传入方负责关闭；此处只取消本 Builder 正在进行的执行。
      */
     @Override
     public void close() {
-        if (dagFlowExecutor != null) {
-            dagFlowExecutor.close();
+        if (ownsExecutor && dagFlowExecutor != null) {
+            // Without active runs only abandoned work can remain, so there is nothing to wait for.
+            dagFlowExecutor.close(activeRunners.isEmpty() ? 0 : 5, TimeUnit.SECONDS);
         }
+        activeRunners.forEach(JobRunner::cancel);
     }
 
 }

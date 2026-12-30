@@ -52,7 +52,7 @@ public class DagFlowReplayCollector {
      */
     public void onNodeStart(String nodeName) {
         NodeEntry entry = entries.get(nodeName);
-        if (entry != null) {
+        if (entry != null && entry.startNanos == 0) {
             entry.startNanos = System.nanoTime();
             entry.threadName = Thread.currentThread().getName();
         }
@@ -62,10 +62,15 @@ public class DagFlowReplayCollector {
      * Record node execution end (called from the executing thread).
      */
     public void onNodeEnd(String nodeName, boolean success, Throwable error) {
+        onNodeEnd(nodeName, success ? com.lesofn.dagflow.model.NodeState.SUCCESS : com.lesofn.dagflow.model.NodeState.FAILED, error);
+    }
+
+    public void onNodeEnd(String nodeName, com.lesofn.dagflow.model.NodeState state, Throwable error) {
         NodeEntry entry = entries.get(nodeName);
-        if (entry != null) {
+        if (entry != null && entry.endNanos == 0) {
             entry.endNanos = System.nanoTime();
-            entry.success = success;
+            entry.success = state == com.lesofn.dagflow.model.NodeState.SUCCESS || state == com.lesofn.dagflow.model.NodeState.SKIPPED;
+            entry.state = state;
             entry.errorMessage = error != null ? error.getMessage() : null;
         }
     }
@@ -105,7 +110,7 @@ public class DagFlowReplayCollector {
                     startMs, endMs,
                     startOffsetMs, endOffsetMs,
                     entry.success,
-                    entry.errorMessage
+                    entry.errorMessage, entry.state
             ));
         }
 
@@ -123,7 +128,8 @@ public class DagFlowReplayCollector {
         volatile long startNanos;
         volatile long endNanos;
         volatile String threadName;
-        volatile boolean success = true;
+        volatile boolean success;
+        volatile com.lesofn.dagflow.model.NodeState state = com.lesofn.dagflow.model.NodeState.WAITING;
         volatile String errorMessage;
     }
 }

@@ -18,18 +18,18 @@ import lombok.Data;
 import lombok.EqualsAndHashCode;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.commons.lang3.tuple.Pair;
-import org.jooq.lambda.fi.util.function.CheckedSupplier;
 
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
-import java.util.function.Supplier;
 
 /**
  * @author sofn
@@ -44,6 +44,16 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
      * 名称，一次job中唯一
      */
     private String name;
+
+    @FunctionalInterface
+    private interface Supplier<R> { R get() throws Throwable; }
+
+    private record Pair<L, R>(L left, R right) {
+        static <L, R> Pair<L, R> of(L left, R right) { return new Pair<>(left, right); }
+        L getLeft() { return left; }
+        R getRight() { return right; }
+    }
+
 
     /**
      * 类
@@ -104,6 +114,8 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
      * Delay between retries.
      */
     private Duration retryDelay;
+    private Predicate<Throwable> retryWhen = failure -> true;
+    private boolean exponentialBackoff;
 
     /**
      * Execution condition. If set and evaluates to false, node is skipped.
@@ -115,7 +127,64 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
      */
     private boolean skipped;
 
+    private volatile NodeState state = NodeState.WAITING;
+    private volatile Span activeSpan;
+    private volatile Throwable timeoutFailure;
+    private boolean recorded;
+    private boolean completing;
     private volatile boolean started;
+    private final Queue<NodeTask> tasks = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final Queue<java.util.concurrent.Future<?>> scheduledTasks = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final Queue<CompletableFuture<?>> children = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final AtomicBoolean stopping = new AtomicBoolean();
+    private final AtomicBoolean fallbackStarted = new AtomicBoolean();
+
+    private static final class NodeTask extends FutureTask<Void> {
+        private volatile Thread runner;
+        private volatile boolean interruptSent;
+
+        NodeTask(Runnable work) { super(work, null); }
+
+        @Override public void run() {
+            boolean pending = !isDone();
+            runner = Thread.currentThread();
+            try { super.run(); }
+            finally {
+                runner = null;
+                // The task may run on a caller-owned thread: do not leak our own interrupt into it.
+                if (pending && interruptSent && isCancelled()) Thread.interrupted();
+            }
+        }
+
+        void stop() {
+            boolean interrupt = runner != Thread.currentThread();
+            // The task may start between this check and cancel, so record the interrupt unconditionally.
+            if (interrupt) interruptSent = true;
+            cancel(interrupt);
+        }
+    }
+
+    private void dispatch(Executor executor, Runnable runnable) {
+        if (stopping.get() || getFuture().isDone()) return;
+        NodeTask task = new NodeTask(() -> {
+            if (!stopping.get() && !getFuture().isDone()) {
+                try { runnable.run(); }
+                catch (Throwable failure) { getFuture().completeExceptionally(failure); }
+            }
+        });
+        tasks.add(task);
+        if (stopping.get() || getFuture().isDone()) task.cancel(true);
+        else if (executor == null) task.run();
+        else executor.execute(task);
+    }
+
+    private void stopTasks() {
+        stopping.set(true);
+        scheduledTasks.forEach(task -> task.cancel(false));
+        tasks.forEach(NodeTask::stop);
+        children.forEach(child -> { if (!child.isDone()) child.cancel(true); });
+    }
+
 
     public DagNode(String name) {
         this.name = name;
@@ -160,11 +229,49 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     public CompletableFuture<Object> getFuture() {
         if (this.future == null) {
             this.future = new CompletableFuture<>();
+            this.future.whenComplete((value, error) -> recordCompletion(error));
         }
         return this.future;
     }
 
+    private synchronized void recordCompletion(Throwable error) {
+        if (recorded) return;
+        recorded = true;
+        scheduledTasks.forEach(task -> task.cancel(false));
+        Throwable cause = error;
+        while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) cause = cause.getCause();
+        if (state != NodeState.SKIPPED && state != NodeState.TIMEOUT) {
+            state = future.isCancelled() || cause instanceof java.util.concurrent.CancellationException
+                    ? NodeState.CANCELLED : error == null ? NodeState.SUCCESS : NodeState.FAILED;
+        }
+        Throwable recordedError = timeoutFailure != null ? timeoutFailure : cause;
+        if (recordedError == null) DagFlowTracing.endSpanOk(activeSpan);
+        else DagFlowTracing.endSpanError(activeSpan, recordedError);
+        if (replayCollector != null) replayCollector.onNodeEnd(name, state, recordedError);
+        if (error != null) stopTasks();
+    }
+
+    /** Ensure terminal observability is published before the runner returns. */
+    public void finishRecording() {
+        if (!getFuture().isDone()) return;
+        Throwable error = null;
+        try { getFuture().join(); }
+        catch (java.util.concurrent.CompletionException failure) { error = failure.getCause(); }
+        catch (java.util.concurrent.CancellationException failure) { error = failure; }
+        recordCompletion(error);
+    }
+
     public CompletableFuture<Object> startNode(C context) {
+        try {
+            return doStartNode(context);
+        } catch (Throwable failure) {
+            getFuture().completeExceptionally(failure);
+            stopTasks();
+            return getFuture();
+        }
+    }
+
+    private CompletableFuture<Object> doStartNode(C context) {
         if (getFuture().isDone()) {
             return getFuture();
         }
@@ -178,10 +285,11 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
             try {
                 if (!condition.test(context)) {
                     this.skipped = true;
+                    this.state = NodeState.SKIPPED;
                     getFuture().complete(null);
                     return getFuture();
                 }
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 log.error("DagFlow condition evaluation error for node [{}]", name, e);
                 getFuture().completeExceptionally(e);
                 return getFuture();
@@ -191,32 +299,116 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         Context parentCtx = parentTraceContext != null ? parentTraceContext : Context.current();
         Span nodeSpan = DagFlowTracing.startNodeSpan(parentCtx, name, getCommandType());
         Context nodeContext = parentCtx.with(nodeSpan);
+        activeSpan = nodeSpan;
+        state = NodeState.RUNNING;
+        Duration effectiveTimeout = resolveTimeout();
+        if (effectiveTimeout != null) {
+            java.util.concurrent.Future<?> timeoutTask = getScheduler().schedule(() -> {
+                TimeoutException failure = new TimeoutException("Node timed out: " + name);
+                synchronized (this) {
+                    if (completing || getFuture().isDone()) return;
+                    // A fallback already running for a failure is the result we want: let it finish.
+                    if (instance.hasFallback() && !fallbackStarted.compareAndSet(false, true)) return;
+                    stopping.set(true);
+                    timeoutFailure = failure;
+                    state = NodeState.TIMEOUT;
+                }
+                DagFlowTracing.endSpanError(nodeSpan, failure);
+                stopTasks();
+                if (!instance.hasFallback()) {
+                    getFuture().completeExceptionally(failure);
+                    return;
+                }
+                startFallback(context, nodeContext, failure);
+
+            }, effectiveTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            scheduledTasks.add(timeoutTask);
+            if (getFuture().isDone()) timeoutTask.cancel(false);
+        }
 
         Executor executor = getExecutor();
 
-        if (this.instance instanceof BatchCommand) {
-            try (Scope ignored = nodeSpan.makeCurrent()) {
-                this.batchExecute(context, nodeContext, nodeSpan);
-            }
-        } else if (executor != null) {
-            executor.execute(nodeContext.wrap(() -> {
+        try {
+            if (this.instance instanceof BatchCommand) {
+                dispatch(executor, nodeContext.wrap(() -> {
+                    try {
+                        try (Scope ignored = nodeSpan.makeCurrent()) {
+                            this.batchExecute(context, nodeContext, nodeSpan);
+                        }
+                    } catch (Throwable failure) {
+                        failBatch(context, nodeContext, failure);
+                    }
+                }));
+            } else if (executor != null) {
+                dispatch(executor, nodeContext.wrap(() -> {
+                    try (Scope ignored = nodeSpan.makeCurrent()) {
+                        this.execute(getFuture(), () -> this.instance.run(context), nodeSpan, context, true);
+                    }
+                }));
+            } else {
                 try (Scope ignored = nodeSpan.makeCurrent()) {
-                    this.execute(getFuture(), CheckedSupplier.unchecked(() -> this.instance.run(context)), nodeSpan, context, true);
+                    this.execute(getFuture(), () -> this.instance.run(context), nodeSpan, context, true);
                 }
-            }));
-        } else {
-            try (Scope ignored = nodeSpan.makeCurrent()) {
-                this.execute(getFuture(), CheckedSupplier.unchecked(() -> this.instance.run(context)), nodeSpan, context, true);
             }
-        }
-
-        // Apply timeout
-        Duration effectiveTimeout = resolveTimeout();
-        if (effectiveTimeout != null) {
-            getFuture().orTimeout(effectiveTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.RejectedExecutionException rejection) {
+            handleRejection(context, nodeContext, rejection, getFuture(), true);
         }
 
         return getFuture();
+    }
+
+    /** Run an already-authorized fallback once, off the (possibly saturated) node executor. */
+    private void startFallback(C context, Context nodeContext, Throwable cause) {
+        NodeTask fallbackTask = new NodeTask(nodeContext.wrap(() -> {
+            try {
+                if (!getFuture().isDone()) getFuture().complete(instance.fallback(context, cause));
+            } catch (Throwable fallbackFailure) {
+                getFuture().completeExceptionally(fallbackFailure);
+            }
+        }));
+        tasks.add(fallbackTask);
+        try {
+            Thread.startVirtualThread(fallbackTask);
+        } catch (Throwable rejected) {
+            getFuture().completeExceptionally(rejected);
+        }
+    }
+
+    /** Fail the whole batch, or degrade it when the command defines a fallback. */
+    private void failBatch(C context, Context nodeContext, Throwable error) {
+        // A timeout or cancellation already owns the outcome when stopping.
+        if (stopping.get() || getFuture().isDone()) return;
+        Throwable failure = error instanceof java.util.concurrent.CompletionException && error.getCause() != null
+                ? error.getCause() : error;
+        if (failure instanceof Error || executorClosed() || !instance.hasFallback()) {
+            getFuture().completeExceptionally(failure);
+        } else if (fallbackStarted.compareAndSet(false, true)) {
+            startFallback(context, nodeContext, failure);
+        }
+    }
+
+    /** True when the DAG executor or the underlying node pool has already been shut down. */
+    private boolean executorClosed() {
+        if (dagFlowExecutor != null && dagFlowExecutor.isClosed()) return true;
+        return getExecutor() instanceof java.util.concurrent.ExecutorService service && service.isShutdown();
+    }
+
+    /** A bounded executor may reject submissions; degrade instead of failing when a fallback exists. */
+    @SuppressWarnings("unchecked")
+    private void handleRejection(C context, Context nodeContext, Throwable rejection,
+                                 CompletableFuture<?> target, boolean allowFallback) {
+        // While stopping, a timeout or cancellation already owns the outcome of this node.
+        if (target.isDone() || stopping.get()) return;
+        // Rejection by a closed executor is misuse or shutdown, not overload: report it.
+        if (allowFallback && !executorClosed() && instance != null
+                && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
+            if (!fallbackStarted.compareAndSet(false, true)) return;
+            log.warn("DagFlow node [{}] rejected by its executor, running fallback", name, rejection);
+            stopping.set(true);
+            startFallback(context, nodeContext, rejection);
+            return;
+        }
+        target.completeExceptionally(rejection);
     }
 
     /**
@@ -278,53 +470,70 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
 
     @SuppressWarnings("unchecked")
     private <R> void execute(CompletableFuture<R> future, Supplier<R> supplier, Span span, C context, boolean allowFallback) {
+        if (future != getFuture()) future.whenComplete((value, error) -> {
+            if (error == null) DagFlowTracing.endSpanOk(span);
+            else DagFlowTracing.endSpanError(span, error);
+        });
         if (replayCollector != null) {
             replayCollector.onNodeStart(name);
         }
         attemptExecute(future, supplier, span, context, allowFallback, 0, null);
     }
 
+    private <R> boolean completeAttempt(CompletableFuture<R> result, R value) {
+        synchronized (this) {
+            if (stopping.get()) return false;
+            if (result == getFuture()) completing = true;
+        }
+        return result.complete(value);
+    }
+
     @SuppressWarnings("unchecked")
     private <R> void attemptExecute(CompletableFuture<R> future, Supplier<R> supplier, Span span, C context,
-                                     boolean allowFallback, int attempt, Exception lastException) {
+                                     boolean allowFallback, int attempt, Throwable lastException) {
+        if (future.isDone() || stopping.get()) return;
         try {
             if (attempt > 0) {
                 log.warn("DagFlow node [{}] retry {}/{}", name, attempt, maxRetries);
             }
             R result = supplier.get();
-            future.complete(result);
-            DagFlowTracing.endSpanOk(span);
-            if (replayCollector != null) {
-                replayCollector.onNodeEnd(name, true, null);
-            }
-        } catch (Exception e) {
-            final Exception failure = e;
-            if (attempt < maxRetries) {
+            if (!completeAttempt(future, result)) return;
+        } catch (Throwable e) {
+            if (future.isDone() || stopping.get()) return;
+            final Throwable failure = e;
+            if (!(failure instanceof Error) && !stopping.get() && !future.isDone() && attempt < maxRetries && retryWhen.test(failure)) {
                 long delayMillis = retryDelay != null ? retryDelay.toMillis() : 0;
-                ScheduledExecutorService scheduler = getScheduler();
-                if (delayMillis > 0 && scheduler != null) {
-                    scheduler.schedule(() -> attemptExecute(future, supplier, span, context, allowFallback, attempt + 1, failure), delayMillis, TimeUnit.MILLISECONDS);
-                } else if (scheduler != null) {
-                    scheduler.schedule(() -> attemptExecute(future, supplier, span, context, allowFallback, attempt + 1, failure), 0, TimeUnit.MILLISECONDS);
-                } else {
-                    attemptExecute(future, supplier, span, context, allowFallback, attempt + 1, failure);
+                if (exponentialBackoff) {
+                    long factor = 1L << Math.min(attempt, 30);
+                    delayMillis = delayMillis > Long.MAX_VALUE / factor ? Long.MAX_VALUE : delayMillis * factor;
                 }
+                Context retryContext = Context.current();
+                Runnable next = () -> {
+                    try {
+                        dispatch(getExecutor(), retryContext.wrap(() -> attemptExecute(future, supplier, span, context, allowFallback, attempt + 1, failure)));
+                    } catch (Throwable rejected) {
+                        handleRejection(context, retryContext, rejected, future, allowFallback);
+                    }
+                };
+                java.util.concurrent.Future<?> retryTask = getScheduler().schedule(next, delayMillis, TimeUnit.MILLISECONDS);
+                scheduledTasks.add(retryTask);
+                if (stopping.get() || getFuture().isDone()) retryTask.cancel(false);
                 return;
             }
 
+            // A retry predicate may outlive the attempt: preserve timeout or cancellation ownership.
+            if (future.isDone() || stopping.get()) return;
+
             // All retries exhausted — try fallback
-            Exception finalException = failure;
-            if (allowFallback && instance != null && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
+            Throwable finalException = failure;
+            if (!(failure instanceof Error) && allowFallback && instance != null && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
+                if (!fallbackStarted.compareAndSet(false, true)) return;
                 try {
                     R fallbackResult = ((DagFlowCommand<C, R>) instance).fallback(context, failure);
                     future.complete(fallbackResult);
                     log.info("DagFlow node [{}] fallback executed", name);
-                    DagFlowTracing.endSpanOk(span);
-                    if (replayCollector != null) {
-                        replayCollector.onNodeEnd(name, true, null);
-                    }
                     return;
-                } catch (Exception fe) {
+                } catch (Throwable fe) {
                     log.error("DagFlow node [{}] fallback failed", name, fe);
                     finalException = fe;
                 }
@@ -333,109 +542,59 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
             // Failed
             log.error("DagFlow run error", finalException);
             future.completeExceptionally(finalException);
-            DagFlowTracing.endSpanError(span, finalException);
-            if (replayCollector != null) {
-                replayCollector.onNodeEnd(name, false, finalException);
-            }
         }
     }
 
     @SuppressWarnings("unchecked")
     <B extends BatchCommand<C, P, R>, P, R> void batchExecute(C context, Context nodeContext, Span nodeSpan) {
-        if (replayCollector != null) {
-            replayCollector.onNodeStart(name);
-        }
+        if (replayCollector != null) replayCollector.onNodeStart(name);
         B batchNode = (B) this.instance;
         Executor executor = getExecutor();
         BatchStrategy strategy = batchNode.batchStrategy();
-
-        Set<P> batchParam = batchNode.batchParam(context);
-        nodeSpan.setAttribute(DagFlowTracing.ATTR_BATCH_SIZE, (long) batchParam.size());
-
-        // 校验策略：requiredCount 不能超过总参数数
-        if (!strategy.isAll() && strategy.getRequiredCount() > batchParam.size()) {
-            IllegalArgumentException ex = new IllegalArgumentException(
-                    "BatchStrategy requiredCount(" + strategy.getRequiredCount() + ") > batchParam size(" + batchParam.size() + ")");
-            getFuture().completeExceptionally(ex);
-            DagFlowTracing.endSpanError(nodeSpan, ex);
-            if (replayCollector != null) {
-                replayCollector.onNodeEnd(name, false, ex);
-            }
-            return;
+        Set<P> params = batchNode.batchParam(context);
+        nodeSpan.setAttribute(DagFlowTracing.ATTR_BATCH_SIZE, (long) params.size());
+        if (!strategy.isAll() && strategy.getRequiredCount() > params.size()) {
+            throw new IllegalArgumentException("Batch required count exceeds parameter count");
         }
-
-        List<Pair<P, CompletableFuture<R>>> childFutures = new ArrayList<>();
-        // 用于 ANY / AT_LEAST_N 策略计数
-        AtomicInteger completedCount = new AtomicInteger(0);
-
-        Duration effectiveTimeout = resolveTimeout();
-        for (P p : batchParam) {
-            CompletableFuture<R> itemFuture = new CompletableFuture<>();
-            if (effectiveTimeout != null) {
-                itemFuture.orTimeout(effectiveTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        List<Pair<P, CompletableFuture<R>>> items = new ArrayList<>();
+        for (P param : params) {
+            CompletableFuture<R> child = new CompletableFuture<>();
+            children.add(child);
+            items.add(Pair.of(param, child));
+        }
+        AtomicInteger successes = new AtomicInteger();
+        if (!strategy.isAll()) {
+            for (Pair<P, CompletableFuture<R>> item : items) {
+                item.getRight().whenComplete((value, error) -> {
+                    if (error == null && successes.incrementAndGet() >= strategy.getRequiredCount()) {
+                        finishBatch(items, nodeSpan);
+                    }
+                });
             }
-            childFutures.add(Pair.of(p, itemFuture));
-
-            Span itemSpan = DagFlowTracing.startBatchItemSpan(nodeContext, name, p);
+        }
+        CompletableFuture.allOf(items.stream().map(Pair::getRight).toArray(CompletableFuture[]::new))
+                .whenComplete((value, error) -> {
+                    if (getFuture().isDone() || stopping.get()) return;
+                    if (strategy.isAll() && error == null) finishBatch(items, nodeSpan);
+                    else if (!strategy.isAll() && items.stream().filter(item -> !item.getRight().isCompletedExceptionally()).count() >= strategy.getRequiredCount()) finishBatch(items, nodeSpan);
+                    else failBatch(context, nodeContext, error != null ? error : new IllegalStateException("Insufficient successful batch items"));
+                });
+        for (Pair<P, CompletableFuture<R>> item : items) {
+            if (getFuture().isDone() || stopping.get()) break;
+            Span itemSpan = DagFlowTracing.startBatchItemSpan(nodeContext, name, item.getLeft());
+            item.getRight().whenComplete((value, error) -> {
+                if (error == null) DagFlowTracing.endSpanOk(itemSpan);
+                else DagFlowTracing.endSpanError(itemSpan, error);
+            });
             Context itemContext = nodeContext.with(itemSpan);
-
-            if (executor != null) {
-                executor.execute(itemContext.wrap(() -> {
+            try {
+                dispatch(executor, itemContext.wrap(() -> {
                     try (Scope ignored = itemSpan.makeCurrent()) {
-                        this.execute(itemFuture, CheckedSupplier.unchecked(() -> batchNode.run(context, p)), itemSpan, context, false);
+                        attemptExecute(item.getRight(), () -> batchNode.run(context, item.getLeft()), itemSpan, context, false, 0, null);
                     }
                 }));
-            } else {
-                try (Scope ignored = itemSpan.makeCurrent()) {
-                    this.execute(itemFuture, CheckedSupplier.unchecked(() -> batchNode.run(context, p)), itemSpan, context, false);
-                }
-            }
-
-            // 注册完成回调：用于 ANY / AT_LEAST_N 提前完成
-            if (!strategy.isAll()) {
-                itemFuture.whenComplete((result, error) -> {
-                    if (error == null) {
-                        int done = completedCount.incrementAndGet();
-                        if (done >= strategy.getRequiredCount()) {
-                            finishBatch(childFutures, nodeSpan);
-                        }
-                    }
-                });
-            }
-        }
-
-        if (strategy.isAll()) {
-            // ALL 策略：等全部完成
-            CompletableFuture.allOf(childFutures.stream().map(Pair::getRight).toArray(CompletableFuture[]::new)).exceptionally(e -> {
-                getFuture().completeExceptionally(e);
-                DagFlowTracing.endSpanError(nodeSpan, e);
-                if (replayCollector != null) {
-                    replayCollector.onNodeEnd(name, false, e);
-                }
-                return null;
-            }).thenRun(() -> {
-                if (childFutures.stream().map(Pair::getRight).noneMatch(CompletableFuture::isCompletedExceptionally)) {
-                    finishBatch(childFutures, nodeSpan);
-                }
-            });
-        } else {
-            // ANY / AT_LEAST_N 策略：任一子任务异常也需要处理
-            for (Pair<P, CompletableFuture<R>> pair : childFutures) {
-                pair.getRight().whenComplete((result, error) -> {
-                    if (error != null && !getFuture().isDone()) {
-                        // 全部子任务完成/失败后仍未达标，则传播异常
-                        boolean allDone = childFutures.stream().map(Pair::getRight)
-                                .allMatch(f -> f.isDone() || f.isCancelled());
-                        if (allDone && completedCount.get() < strategy.getRequiredCount()) {
-                            getFuture().completeExceptionally(error);
-                            cancelRemaining(childFutures);
-                            DagFlowTracing.endSpanError(nodeSpan, error);
-                            if (replayCollector != null) {
-                                replayCollector.onNodeEnd(name, false, error);
-                            }
-                        }
-                    }
-                });
+            } catch (java.util.concurrent.RejectedExecutionException rejection) {
+                item.getRight().completeExceptionally(rejection);
             }
         }
     }
@@ -454,18 +613,15 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
             if (f.isDone() && !f.isCompletedExceptionally() && !f.isCancelled()) {
                 try {
                     map.put(pair.getLeft(), f.get());
-                } catch (Exception e) {
+                } catch (Throwable e) {
                     log.error("get future value error", e);
                     Thread.currentThread().interrupt();
                 }
             }
         }
-        if (getFuture().complete(map)) {
+        if (completeAttempt(getFuture(), map)) {
             cancelRemaining(childFutures);
-            DagFlowTracing.endSpanOk(nodeSpan);
-            if (replayCollector != null) {
-                replayCollector.onNodeEnd(name, true, null);
-            }
+            stopTasks();
         }
     }
 
@@ -482,6 +638,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     }
 
     public void cancel() {
+        stopTasks();
         if (future != null && !future.isCancelled() && !future.isDone() && !future.isCompletedExceptionally()) {
             log.info("DagFlow canceled: " + this.name);
             future.cancel(true);

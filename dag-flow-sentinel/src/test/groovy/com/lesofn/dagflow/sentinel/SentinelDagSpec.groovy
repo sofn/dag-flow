@@ -20,10 +20,12 @@ class SentinelDagSpec extends Specification {
     def setup() {
         // Ensure a clean rule set for every test
         FlowRuleManager.loadRules([])
+        com.alibaba.csp.sentinel.slots.block.degrade.DegradeRuleManager.loadRules([])
     }
 
     def cleanup() {
         FlowRuleManager.loadRules([])
+        com.alibaba.csp.sentinel.slots.block.degrade.DegradeRuleManager.loadRules([])
     }
 
     private static List<FlowRule> blockAllRule(String resource) {
@@ -55,7 +57,10 @@ class SentinelDagSpec extends Specification {
         def ctx = new SimpleContext(name: "sentinel-block-fallback")
         FlowRuleManager.loadRules(blockAllRule("blocked"))
         def command = new SentinelCommand<SimpleContext, String>("blocked", { c -> "should_not_run" })
-                .withFallback({ c, e -> "fallback_value" })
+                .withFallback({ c, e ->
+                    assert e instanceof com.alibaba.csp.sentinel.slots.block.BlockException
+                    "fallback_value"
+                })
 
         when:
         def runner = new SentinelJobBuilder<SimpleContext>()
@@ -132,4 +137,28 @@ class SentinelDagSpec extends Specification {
         then:
         runner.getResult("unstableNode") == "degraded"
     }
+    def 'business exceptions are reported to the Sentinel circuit breaker'() {
+        given:
+        def calls = new java.util.concurrent.atomic.AtomicInteger()
+        def resource = 'business-breaker-' + UUID.randomUUID()
+        def rule = new com.alibaba.csp.sentinel.slots.block.degrade.DegradeRule(resource)
+        rule.grade = RuleConstant.DEGRADE_GRADE_EXCEPTION_COUNT
+        rule.count = 2
+        rule.minRequestAmount = 2
+        rule.timeWindow = 10
+        rule.statIntervalMs = 10000
+        com.alibaba.csp.sentinel.slots.block.degrade.DegradeRuleManager.loadRules([rule])
+        def command = new SentinelCommand<SimpleContext, String>(resource, { c ->
+            calls.incrementAndGet()
+            throw new IllegalStateException('business failure')
+        }).withFallback({ c, e -> 'fallback' })
+        def builder = new SentinelJobBuilder<SimpleContext>().addSentinelNode('protected', command)
+        when:
+        10.times { builder.run(new SimpleContext()) }
+        then:
+        calls.get() < 10
+        cleanup:
+        builder.close()
+    }
+
 }

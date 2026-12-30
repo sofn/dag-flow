@@ -5,6 +5,7 @@ package com.lesofn.dagflow.exception;
  *
  * @author sofn
  */
+@Deprecated
 public class DagFlowTimeoutException extends DagFlowRunException {
 
     public DagFlowTimeoutException(String message) {

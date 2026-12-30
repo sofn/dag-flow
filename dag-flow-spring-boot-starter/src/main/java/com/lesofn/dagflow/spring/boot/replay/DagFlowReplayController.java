@@ -59,7 +59,7 @@ public class DagFlowReplayController {
                     .append("<td>").append(r.getNodeCount()).append("</td>")
                     .append("<td>").append(r.getTotalDurationMs()).append("ms</td>")
                     .append("<td class='").append(statusClass).append("'>").append(r.isSuccess() ? "SUCCESS" : "FAILED").append("</td>")
-                    .append("<td><a href='/dagflow/replay/").append(encodedId).append("'>View</a></td>")
+                    .append("<td><a href='").append(replayPath()).append("/").append(encodedId).append("'>View</a></td>")
                     .append("</tr>");
         }
         html.append("</table></div></body></html>");
@@ -123,7 +123,7 @@ public class DagFlowReplayController {
         StringBuilder html = new StringBuilder();
         html.append(HTML_HEAD);
         html.append("<body><div class='container'>");
-        html.append("<p><a href='/dagflow/replay'>&larr; Back to list</a></p>");
+        html.append("<p><a href='").append(replayPath()).append("'>&larr; Back to list</a></p>");
         html.append("<h1>DAG Execution ").append(escapeHtml(replay.getId())).append("</h1>");
         html.append("<div class='info'>");
         html.append("<span>Time: ").append(TIME_FMT.format(replay.getStartTime())).append("</span>");
@@ -192,7 +192,8 @@ public class DagFlowReplayController {
                     : node.getDependencies().stream()
                             .map(DagFlowReplayController::escapeHtml)
                             .collect(Collectors.joining(", "));
-            String statusText = node.isSuccess() ? "OK" : escapeHtml(String.valueOf(node.getErrorMessage()));
+            String statusText = node.getState().name();
+            if (node.getErrorMessage() != null) statusText += ": " + escapeHtml(node.getErrorMessage());
             html.append("<tr>")
                     .append("<td><code>").append(escapedNodeName).append("</code></td>")
                     .append("<td>").append(escapedNodeType).append("</td>")
@@ -278,4 +279,15 @@ public class DagFlowReplayController {
     public record ReplaySummary(String id, String time, int nodeCount, long durationMs, boolean success) implements java.io.Serializable {
         private static final long serialVersionUID = 1L;
     }
+    private static String replayPath() {
+        String contextPath = "";
+        try {
+            contextPath = org.springframework.web.servlet.support.ServletUriComponentsBuilder
+                    .fromCurrentContextPath().build().getPath();
+        } catch (IllegalStateException noRequest) {
+            // Direct invocation outside an HTTP request uses the root context.
+        }
+        return escapeHtml((contextPath == null ? "" : contextPath) + "/dagflow/replay");
+    }
+
 }

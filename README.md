@@ -7,7 +7,7 @@
 Simplify multi-threaded task orchestration — declare dependencies, and the framework maximizes parallelism automatically.
 
 [![Java](https://img.shields.io/badge/Java-21%2B-blue?logo=openjdk)](https://openjdk.org/)
-[![Gradle](https://img.shields.io/badge/Gradle-8.10-02303A?logo=gradle)](https://gradle.org/)
+[![Gradle](https://img.shields.io/badge/Gradle-9.5.1-02303A?logo=gradle)](https://gradle.org/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green)](LICENSE)
 
 [**English**](README.md) | [**中文**](README_zh.md)
@@ -19,7 +19,7 @@ Simplify multi-threaded task orchestration — declare dependencies, and the fra
 ## Features
 
 - **DAG-based parallel execution** — Automatically maximizes parallelism based on declared dependencies using `CompletableFuture`
-- **Multiple command types** — `SyncCommand` (caller thread), `AsyncCommand` (I/O pool), `CalcCommand` (CPU pool), `BatchCommand` (fan-out with ALL/ANY/AT_LEAST_N strategies)
+- **Multiple command types** — `SyncCommand` (dedicated sync thread pool), `AsyncCommand` (I/O pool), `CalcCommand` (CPU pool), `BatchCommand` (fan-out with ALL/ANY/AT_LEAST_N strategies)
 - **Cycle detection** — DFS-based cycle detection before execution with clear error reporting
 - **Fluent builder API** — Chain `.node().depend()` calls; builder is reusable across runs
 - **Auto-naming** — `node(Class)` auto-generates names (`fetchOrder#0`, `fetchOrder#1`, ...); `node(Function)` uses `node#0`, `node#1`, ...
@@ -30,10 +30,10 @@ Simplify multi-threaded task orchestration — declare dependencies, and the fra
 - **Spring Cloud Circuit Breaker integration** — `dag-flow-spring-cloud-circuitbreaker` module wraps nodes with Spring Cloud `CircuitBreaker` abstraction
 - **Spring Boot Starter** — `dag-flow-spring-boot-starter` auto-configures dag-flow engine; `dependSpringBean()` works out of the box
 - **Virtual threads** — `useVirtualThreads()` enables Java 21 virtual threads for all non-sync nodes; traditional thread pools remain the default
-- **Smart thread pools** — I/O pool (2x–8x cores) and CPU pool (cores+1) with `CallerRunsPolicy`
+- **Smart thread pools** — I/O pool (8x cores) and CPU pool (cores+1) with unbounded queues
 - **OpenTelemetry tracing** — Built-in distributed tracing via `opentelemetry-api`; creates root span per DAG run, child spans per node, and batch-item spans — no-op when SDK is absent
 - **Replay profiling** — `enableReplay()` records per-node start/end timing; print text-based Gantt charts and waterfall timelines; Spring Boot web UI at `/dagflow/replay` with configurable LRU cache
-- **Node timeout** — Per-node and DAG-level timeout support via `CompletableFuture.orTimeout()`; declare via builder `.timeout()` or command `timeout()` method
+- **Node timeout** — Per-node and DAG-level timeout support via a scheduler; declare via builder `.timeout()` or command `timeout()` method
 - **Lightweight retry** — Built-in per-node retry with configurable max attempts and delay — no external dependencies needed
 - **Conditional execution** — `dependIf()` / `dependIfNot()` enable runtime branch selection; result-aware overloads receive the dependency's typed return value
 - **Fallback / default values** — Commands can define `fallback(context, cause)` to return degraded results on failure
@@ -115,14 +115,16 @@ public class CalcDiscount implements CalcCommand<OrderContext, BigDecimal> {
 OrderContext context = new OrderContext();
 context.setOrderId("12345");
 
-JobRunner<OrderContext> runner = new JobBuilder<OrderContext>()
-        .node(FetchOrder.class)
-        .node(FetchUser.class)
-        .node(CalcDiscount.class).depend(FetchOrder.class, FetchUser.class)
-        .node(BuildResult.class).depend(CalcDiscount.class)
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    JobRunner<OrderContext> runner = builder
+            .node(FetchOrder.class)
+            .node(FetchUser.class)
+            .node(CalcDiscount.class).depend(FetchOrder.class, FetchUser.class)
+            .node(BuildResult.class).depend(CalcDiscount.class)
+            .run(context);
 
-Result result = runner.getResult(BuildResult.class);
+    Result result = runner.getResult(BuildResult.class);
+}
 ```
 
 This builds and executes the following DAG:
@@ -155,7 +157,7 @@ See [dag-flow-examples/README.md](dag-flow-examples/README.md) for a complete li
 
 ```
 DagFlowCommand<C, R>                  // Base: R run(C context)
-├── SyncCommand<C, R>                  // Runs on caller thread
+├── SyncCommand<C, R>                  // Runs on dedicated sync thread pool
 ├── AsyncCommand<C, R>                 // Runs on I/O thread pool
 ├── CalcCommand<C, R>                  // Runs on CPU thread pool
 │   ├── FunctionCommand                // Lambda Function<C, R> wrapper
@@ -186,10 +188,10 @@ Extensions (SyncCommand-based):
 
 | Pool | Core | Max | Queue | Use Case |
 |---|---|---|---|---|
-| **Async (I/O)** | CPU × 2 | CPU × 8 | CPU × 16 | Network calls, DB queries, file I/O |
-| **Calc (CPU)** | CPU + 1 | CPU + 1 | CPU × 4 | Computation, transformation, aggregation |
+| **Async (I/O)** | CPU × 8 | CPU × 8 | Unbounded | Network calls, DB queries, file I/O |
+| **Calc (CPU)** | CPU + 1 | CPU + 1 | Unbounded | Computation, transformation, aggregation |
 
-Both pools use `CallerRunsPolicy` as the rejection handler.
+Pools are created on first use with daemon threads that retire after 60s idle; the I/O pool starts at full core size so I/O nodes do not queue behind a small core pool. Queues are unbounded: overload is absorbed as queued work and memory rather than rejected, so a large batch does not fail with `RejectedExecutionException`. For explicit backpressure, supply a bounded pool through `DagFlowExecutor.custom(...)`. When a bounded pool rejects a node submission, a configured `fallback(context, cause)` is invoked instead of failing the node; otherwise the node fails with `RejectedExecutionException`.
 
 ## Advanced Usage
 
@@ -198,11 +200,13 @@ Both pools use `CallerRunsPolicy` as the rejection handler.
 When you use `node(Class)` without an explicit name, dag-flow auto-generates a name using the pattern `className#0`, `className#1`, etc.:
 
 ```java
-new JobBuilder<OrderContext>()
-        .node(FetchOrder.class)       // auto-named "fetchOrder#0"
-        .node(FetchOrder.class)       // auto-named "fetchOrder#1"
-        .node(CalcDiscount.class)     // auto-named "calcDiscount#0"
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(FetchOrder.class)       // auto-named "fetchOrder#0"
+            .node(FetchOrder.class)       // auto-named "fetchOrder#1"
+            .node(CalcDiscount.class)     // auto-named "calcDiscount#0"
+            .run(context);
+}
 ```
 
 Lambda nodes use the prefix `node`: `node#0`, `node#1`, ...
@@ -218,18 +222,20 @@ builder.node("myCustomName", FetchOrder.class);
 Results can be fetched by node class or by node name. Auto-named nodes use the generated name (`fetchOrder#0`, `node#1`, etc.), and explicitly named nodes use the provided name.
 
 ```java
-JobRunner<OrderContext> runner = new JobBuilder<OrderContext>()
-        .node("fetchOrder", FetchOrder.class)
-        .node("calcDiscount", CalcDiscount.class).depend("fetchOrder")
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    JobRunner<OrderContext> runner = builder
+            .node("fetchOrder", FetchOrder.class)
+            .node("calcDiscount", CalcDiscount.class).depend("fetchOrder")
+            .run(context);
 
-// By class
-Order order = runner.getResult(FetchOrder.class);
-Order orderFromContext = context.getResult(FetchOrder.class);
+    // By class
+    Order order = runner.getResult(FetchOrder.class);
+    Order orderFromContext = context.getResult(FetchOrder.class);
 
-// By name
-Order orderByName = runner.getResult("fetchOrder");
-Order orderByNameFromContext = context.getResult("fetchOrder");
+    // By name
+    Order orderByName = runner.getResult("fetchOrder");
+    Order orderByNameFromContext = context.getResult("fetchOrder");
+}
 ```
 
 Both `JobRunner` and `DagFlowContext` provide `getResult(Class)` and `getResult(String)`, so named or auto-named nodes can be retrieved without a class reference.
@@ -239,13 +245,15 @@ Both `JobRunner` and `DagFlowContext` provide `getResult(Class)` and `getResult(
 For lightweight logic, skip creating a class:
 
 ```java
-new JobBuilder<OrderContext>()
-        .node(FetchOrder.class)
-        .node("format", (Function<OrderContext, String>) ctx -> {
-            Order order = ctx.getResult(FetchOrder.class);
-            return order.toString();
-        }).depend(FetchOrder.class)
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(FetchOrder.class)
+            .node("format", (Function<OrderContext, String>) ctx -> {
+                Order order = ctx.getResult(FetchOrder.class);
+                return order.toString();
+            }).depend(FetchOrder.class)
+            .run(context);
+}
 ```
 
 ### Batch Command
@@ -338,9 +346,11 @@ public class CalcDiscount implements CalcCommand<OrderContext, BigDecimal> {
 }
 
 // No need to call .depend() in the builder
-new JobBuilder<OrderContext>()
-        .node(CalcDiscount.class)      // auto-resolves dependency on FetchOrder
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(CalcDiscount.class)      // auto-resolves dependency on FetchOrder
+            .run(context);
+}
 ```
 
 ### Resilience4j Integration
@@ -358,10 +368,12 @@ Resilience4jCommand<MyContext, String> command =
                 .withCircuitBreaker(cb)
                 .withRetry(retry);
 
-JobRunner<MyContext> runner = new Resilience4jJobBuilder<MyContext>()
-        .addResilience4jNode("protectedCall", command)
-        .node(DownstreamJob.class).depend("protectedCall")
-        .run(context);
+try (Resilience4jJobBuilder<MyContext> builder = new Resilience4jJobBuilder<MyContext>()) {
+    JobRunner<MyContext> runner = builder
+            .addResilience4jNode("protectedCall", command)
+            .node(DownstreamJob.class).depend("protectedCall")
+            .run(context);
+}
 ```
 
 Supported decorators: `CircuitBreaker`, `Retry`, `Bulkhead`, `RateLimiter`, `TimeLimiter` — can be combined freely.
@@ -387,10 +399,12 @@ SentinelCommand<MyContext, String> command =
         new SentinelCommand<>("myResource", ctx -> callRemoteService(ctx))
                 .withFallback((ctx, cause) -> "fallback");
 
-JobRunner<MyContext> runner = new SentinelJobBuilder<MyContext>()
-        .addSentinelNode("protectedCall", command)
-        .node(DownstreamJob.class).depend("protectedCall")
-        .run(context);
+try (SentinelJobBuilder<MyContext> builder = new SentinelJobBuilder<MyContext>()) {
+    JobRunner<MyContext> runner = builder
+            .addSentinelNode("protectedCall", command)
+            .node(DownstreamJob.class).depend("protectedCall")
+            .run(context);
+}
 ```
 
 The fallback is invoked when Sentinel blocks the call (`BlockException`) or the business function fails.
@@ -410,10 +424,12 @@ SpringCloudCircuitBreakerCommand<MyContext, String> command =
                 .withCircuitBreaker(cb)
                 .withFallback(cause -> "fallback");
 
-JobRunner<MyContext> runner = new SpringCloudCircuitBreakerJobBuilder<MyContext>()
-        .addCircuitBreakerNode("protectedCall", command)
-        .node(DownstreamJob.class).depend("protectedCall")
-        .run(context);
+try (SpringCloudCircuitBreakerJobBuilder<MyContext> builder = new SpringCloudCircuitBreakerJobBuilder<MyContext>()) {
+    JobRunner<MyContext> runner = builder
+            .addCircuitBreakerNode("protectedCall", command)
+            .node(DownstreamJob.class).depend("protectedCall")
+            .run(context);
+}
 ```
 
 Works with any `org.springframework.cloud.client.circuitbreaker.CircuitBreaker` implementation.
@@ -443,10 +459,12 @@ public class OrderService implements AsyncCommand<OrderContext, Order> {
 }
 
 // Reference Spring beans by name in DAG construction
-new JobBuilder<OrderContext>()
-        .node(CalcDiscount.class)
-        .dependSpringBean("orderService")   // resolved from Spring ApplicationContext
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(CalcDiscount.class)
+            .dependSpringBean("orderService")   // resolved from Spring ApplicationContext
+            .run(context);
+}
 ```
 
 Configuration via `application.properties` / `application.yml`:
@@ -461,15 +479,17 @@ dagflow.enabled=false
 Enable virtual threads for all non-sync nodes with a single call:
 
 ```java
-JobRunner<MyContext> runner = new JobBuilder<MyContext>()
-        .useVirtualThreads()                   // enable virtual threads
-        .node(FetchOrder.class)                // AsyncCommand → virtual thread
-        .node(FetchUser.class)                 // AsyncCommand → virtual thread
-        .node(CalcDiscount.class).depend(FetchOrder.class, FetchUser.class)
-        .run(context);
+try (JobBuilder<MyContext> builder = new JobBuilder<MyContext>()) {
+    JobRunner<MyContext> runner = builder
+            .useVirtualThreads()                   // enable virtual threads
+            .node(FetchOrder.class)                // AsyncCommand → virtual thread
+            .node(FetchUser.class)                 // AsyncCommand → virtual thread
+            .node(CalcDiscount.class).depend(FetchOrder.class, FetchUser.class)
+            .run(context);
+}
 ```
 
-- `SyncCommand` — still runs on the caller thread (unchanged)
+- `SyncCommand` — still runs on the dedicated sync thread pool
 - `AsyncCommand` / `CalcCommand` — runs on virtual threads instead of platform thread pools
 - Without `useVirtualThreads()`, the traditional I/O and CPU thread pools are used (default behavior)
 
@@ -491,13 +511,15 @@ When no OpenTelemetry SDK is configured, all tracing operations are **no-op** wi
 DagFlowTracing.setOpenTelemetry(myOpenTelemetrySdk);
 
 // Then run the DAG as normal — spans are created automatically
-new JobBuilder<MyContext>()
-        .node(FetchOrder.class)
-        .node(CalcDiscount.class).depend(FetchOrder.class)
-        .run(context);
+try (JobBuilder<MyContext> builder = new JobBuilder<MyContext>()) {
+    builder
+            .node(FetchOrder.class)
+            .node(CalcDiscount.class).depend(FetchOrder.class)
+            .run(context);
 
-// Reset to GlobalOpenTelemetry
-DagFlowTracing.setOpenTelemetry(null);
+    // Reset to GlobalOpenTelemetry
+    DagFlowTracing.setOpenTelemetry(null);
+}
 ```
 
 Spring Boot configuration:
@@ -512,22 +534,24 @@ dagflow.tracing-enabled=false
 Enable execution profiling to record per-node timing data. After execution, print text-based Gantt charts or waterfall timelines:
 
 ```java
-JobRunner<MyContext> runner = new JobBuilder<MyContext>()
-        .enableReplay()                           // enable profiling
-        .node(FetchOrder.class)
-        .node(FetchUser.class)
-        .node(CalcDiscount.class).depend(FetchOrder.class, FetchUser.class)
-        .node(BuildResult.class).depend(CalcDiscount.class)
-        .run(context);
+try (JobBuilder<MyContext> builder = new JobBuilder<MyContext>()) {
+    JobRunner<MyContext> runner = builder
+            .enableReplay()                           // enable profiling
+            .node(FetchOrder.class)
+            .node(FetchUser.class)
+            .node(CalcDiscount.class).depend(FetchOrder.class, FetchUser.class)
+            .node(BuildResult.class).depend(CalcDiscount.class)
+            .run(context);
 
-// Get the replay record
-DagFlowReplay replay = runner.getReplayRecord();
+    // Get the replay record
+    DagFlowReplay replay = runner.getReplayRecord();
 
-// Print text-based Gantt chart
-System.out.println(replay.toGantt());
+    // Print text-based Gantt chart
+    System.out.println(replay.toGantt());
 
-// Print Chrome DevTools-style waterfall timeline
-System.out.println(replay.toTimeline());
+    // Print Chrome DevTools-style waterfall timeline
+    System.out.println(replay.toTimeline());
+}
 ```
 
 Example Gantt chart output:
@@ -608,10 +632,12 @@ dag-flow supports both per-node and DAG-level timeouts to prevent blocking execu
 #### Node-Level Timeout (Builder)
 
 ```java
-new JobBuilder<OrderContext>()
-        .node(FetchOrder.class).timeout(Duration.ofSeconds(3))   // 3s timeout for this node
-        .node(CalcDiscount.class).depend(FetchOrder.class)
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(FetchOrder.class).timeout(Duration.ofSeconds(3))   // 3s timeout for this node
+            .node(CalcDiscount.class).depend(FetchOrder.class)
+            .run(context);
+}
 ```
 
 #### Node-Level Timeout (Command Declaration)
@@ -637,24 +663,28 @@ Builder-set timeout takes priority over command-declared timeout.
 #### DAG-Level Timeout
 
 ```java
-new JobBuilder<OrderContext>()
-        .node(FetchOrder.class)
-        .node(CalcDiscount.class).depend(FetchOrder.class)
-        .dagTimeout(Duration.ofSeconds(10))   // entire DAG must finish in 10s
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(FetchOrder.class)
+            .node(CalcDiscount.class).depend(FetchOrder.class)
+            .dagTimeout(Duration.ofSeconds(10))   // entire DAG must finish in 10s
+            .run(context);
+}
 ```
 
-When a timeout is exceeded, the node's `CompletableFuture` completes exceptionally with `TimeoutException`, which propagates as `ExecutionException`.
+A node timeout interrupts work and invokes a configured fallback. Without fallback it fails with TimeoutException, propagated by run() as ExecutionException. DAG timeout cancels remaining nodes.
 
 ### Lightweight Retry
 
 Built-in per-node retry in the core module — no external dependencies required:
 
 ```java
-new JobBuilder<OrderContext>()
-        .node(FetchOrder.class).retry(3, Duration.ofMillis(100))   // 3 retries, 100ms delay
-        .node(CalcDiscount.class).depend(FetchOrder.class)
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(FetchOrder.class).retry(3, Duration.ofMillis(100))   // 3 retries, 100ms delay
+            .node(CalcDiscount.class).depend(FetchOrder.class)
+            .run(context);
+}
 ```
 
 - On failure, the node retries up to `maxRetries` times with the specified delay between attempts
@@ -667,14 +697,16 @@ new JobBuilder<OrderContext>()
 Use `dependIf()` and `dependIfNot()` to create dynamic DAGs where branches are selected at runtime based on upstream results:
 
 ```java
-new JobBuilder<OrderContext>()
-        .node(CheckVip.class)
-        .node(VipDiscount.class)
-            .dependIf(CheckVip.class, ctx -> ctx.getResult(CheckVip.class))
-        .node(NormalDiscount.class)
-            .dependIfNot(CheckVip.class, ctx -> ctx.getResult(CheckVip.class))
-        .node(BuildResult.class).depend(VipDiscount.class, NormalDiscount.class)
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(CheckVip.class)
+            .node(VipDiscount.class)
+                .dependIf(CheckVip.class, ctx -> ctx.getResult(CheckVip.class))
+            .node(NormalDiscount.class)
+                .dependIfNot(CheckVip.class, ctx -> ctx.getResult(CheckVip.class))
+            .node(BuildResult.class).depend(VipDiscount.class, NormalDiscount.class)
+            .run(context);
+}
 ```
 
 ```
@@ -714,18 +746,21 @@ public class FetchOrder implements AsyncCommand<OrderContext, Order> {
 }
 ```
 
-- When a node fails (after all retries if retry is configured), `fallback(context, cause)` is invoked
+- When a node fails (after all retries if retry is configured), times out, or is rejected by a bounded executor, `fallback(context, cause)` is invoked
 - If fallback succeeds, the node completes normally with the fallback result
 - Downstream nodes see the fallback result as a normal result
 - If fallback itself throws, the exception propagates as usual
 - `hasFallback()` must return `true` to activate the fallback mechanism
+- Fallback starts at most once per node and also covers batch item failures, rejected batch items and `batchParam` errors. Timeout and rejection fallbacks run on a virtual thread (ordinary failure fallbacks run on the node's execution thread). Because virtual-thread fallbacks are not bounded by the node pool's thread count, protect the backup service with a `Bulkhead` or semaphore inside the fallback when many nodes degrade at once (the overall DAG remains bounded by `dagTimeout`).
 
 **Combining retry + fallback:**
 
 ```java
-new JobBuilder<OrderContext>()
-        .node(FetchOrder.class).retry(2, Duration.ofMillis(100))   // retry 2 times, then fallback
-        .run(context);
+try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
+    builder
+            .node(FetchOrder.class).retry(2, Duration.ofMillis(100))   // retry 2 times, then fallback
+            .run(context);
+}
 ```
 
 ## Project Structure
@@ -815,8 +850,46 @@ Run benchmarks yourself:
 ## Requirements
 
 - **Java** 21+
-- **Gradle** 8.10+ (wrapper included)
+- **Gradle** 9.5.1 (wrapper included)
 
 ## License
 
 [Apache License 2.0](LICENSE)
+
+## Execution lifecycle and ownership
+
+Reuse a configured `JobBuilder` for concurrent requests and close it when the application stops, or use try-with-resources for one execution. Owned pools are created on first use and closed by the builder; a `DagFlowExecutor` supplied via `executor(...)` is caller-owned and may be shared by multiple builders, so the caller must close it (closing one builder never shuts down a shared pool). Default pools use unbounded queues, so excess submissions queue instead of being rejected; use a bounded caller-supplied pool when backpressure is required. Closing a builder cancels its in-flight runs, including those waiting for a retry, and shuts down its owned pools (all pools share one wait deadline) without affecting other builders' runs. When a work item runs on a caller-owned thread (same-thread executors or a saturated `CallerRunsPolicy` pool), cancellation may interrupt the running task, but the framework clears its own interrupt flag when the task finishes so later caller work is unaffected. Timeout fallbacks run on a virtual thread so they are not stuck behind a saturated pool, and are not limited by the node pool's thread count. Rejection fallback applies only when the pool is still open (overload backpressure); running a builder after its pool is shut down fails with `RejectedExecutionException`.
+
+Closing a shared `DagFlowExecutor` waits for its owned pools to finish within the shared deadline (5 seconds by default), then cancels all unfinished DAG runs registered with it, including retry waits and discarded queued work. Cancellation also runs if shutdown is interrupted. Caller-supplied pools remain open. New runs after executor shutdown starts fail with `RejectedExecutionException`.
+
+DAG timeout starts before root submission. Timeout and cancellation prevent further dependent nodes and retries from starting and interrupt submitted work. `BatchStrategy.ANY` and `AT_LEAST_N` interrupt remaining items after the required successes. Interruption is cooperative: configure request deadlines on clients that do not respond to interruption. Node timeout invokes the configured fallback; the replay state remains `TIMEOUT` and its span records an error, even if fallback returns a value. `failFast(true)` cancels other nodes on failure; the default waits for all nodes.
+
+`retry(count, delay, failure -> failure instanceof IOException, true)` filters retryable failures and uses exponential backoff. JVM `Error` is never retried or passed to fallback. Retry timing uses the scheduler; execution and trace context return to the original executor. Repeated conditional dependencies are combined with AND. Class result lookup returns the first registered node; use names to distinguish multiple instances.
+
+`DynamicDag` shares the execution engine and configuration of `JobBuilder`, including replay, timeout, retry and error handling. Its `addNode`, `funcNode` and `consumerNode` methods require named dependencies to exist and reject duplicate names.
+
+Replay remains available through `context.getReplayRecord()` after `run` throws. The starter replay store requires explicit insertion: inject `DagFlowReplayStore` and call `store.put(context.getReplayRecord())` in a `finally` block around an `enableReplay()` execution. Enabling the replay endpoint alone does not record runs. Protect `/dagflow/replay/**` with application authentication and network access controls; records include node names, thread names and errors. Batch parameters are excluded from tracing by default.
+
+## Publishing and reproducible builds
+
+The documented coordinates are available only after publishing; this project does not claim a Maven Central release. Run `./gradlew publish -PdagflowRepositoryUrl=https://your-repository.example/snapshots` with `DAGFLOW_REPOSITORY_USERNAME` and `DAGFLOW_REPOSITORY_PASSWORD`, or `./gradlew publishToMavenLocal` for local integration. The private repository URL and credentials are deployment configuration.
+
+CI builds and tests on Java 21 and 25, runs the real benchmark task and examples, and checks Java style. Dependency versions are locked and Gradle's distribution checksum is verified. Regenerate locks for every module when upgrading dependencies:
+
+```bash
+./gradlew \
+    :dag-flow-core:dependencies \
+    :dag-flow-resilience4j:dependencies \
+    :dag-flow-sentinel:dependencies \
+    :dag-flow-spring-cloud-circuitbreaker:dependencies \
+    :dag-flow-spring-boot-starter:dependencies \
+    :dag-flow-examples:dependencies --write-locks
+```
+
+Review lock and verification metadata changes together with dependency upgrades. See [release notes](docs/release-notes.md) for integration changes.
+
+The benchmark results above are historical measurements, not guarantees. Measure P95 latency, calls continuing after timeout and peak thread count in the intended workload. `AiOrchestrationExample` uses a fake model client to demonstrate retrieval, merging and timeout fallback without a model SDK. Long-lived agents, human approval and durable workflows remain outside this in-process DAG framework.
+
+For multiple Spring contexts, bind each builder with `springContext(applicationContext)` before registering bean dependencies. The legacy static SpringContextHolder resolves the most recently injected context.
+
+Generate verification metadata with a fresh `GRADLE_USER_HOME` when updating dependencies, so parent POMs and Gradle module files are included. Run the build with strict verification afterward and let CI validate the fresh-cache dependency graph.

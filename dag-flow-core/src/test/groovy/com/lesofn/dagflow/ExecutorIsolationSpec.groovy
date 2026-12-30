@@ -62,7 +62,7 @@ class ExecutorIsolationSpec extends Specification {
         dag.close()
 
         then:
-        dag.executorOverride.isShutdown()
+        dag.dagFlowExecutor.asyncExecutor().isShutdown()
     }
 
     def "custom executor is used by async node"() {

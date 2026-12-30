@@ -238,4 +238,33 @@ class Resilience4jDagSpec extends Specification {
         runner.getResult("r4j1") == "node1_result"
         runner.getResult("r4j2") == "node2_result"
     }
+
+    def "TimeLimiter and DAG timeout interrupt the running call"() {
+        given:
+        def interrupted = new java.util.concurrent.CountDownLatch(1)
+        def scheduler = java.util.concurrent.Executors.newScheduledThreadPool(1)
+        def limiter = io.github.resilience4j.timelimiter.TimeLimiter.of(java.time.Duration.ofMillis(limitMillis))
+        def command = new Resilience4jCommand({ c ->
+            try { Thread.sleep(3000) } catch (InterruptedException e) { interrupted.countDown() }
+            "late"
+        } as java.util.function.Function).withTimeLimiter(limiter, scheduler)
+        def builder = new Resilience4jJobBuilder()
+        builder.addResilience4jNode("limited", command).dagTimeout(java.time.Duration.ofMillis(dagMillis))
+
+        when:
+        builder.run(new com.lesofn.dagflow.api.context.DagFlowContext() {})
+
+        then:
+        thrown(java.util.concurrent.ExecutionException)
+        interrupted.await(1, java.util.concurrent.TimeUnit.SECONDS)
+
+        cleanup:
+        builder.close()
+        scheduler.shutdownNow()
+
+        where:
+        limitMillis | dagMillis
+        100         | 5000
+        5000        | 100
+    }
 }
