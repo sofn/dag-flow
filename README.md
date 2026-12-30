@@ -33,7 +33,7 @@ Simplify multi-threaded task orchestration — declare dependencies, and the fra
 - **Smart thread pools** — I/O pool (8x cores) and CPU pool (cores+1) with unbounded queues
 - **OpenTelemetry tracing** — Built-in distributed tracing via `opentelemetry-api`; creates root span per DAG run, child spans per node, and batch-item spans — no-op when SDK is absent
 - **Replay profiling** — `enableReplay()` records per-node start/end timing; print text-based Gantt charts and waterfall timelines; Spring Boot web UI at `/dagflow/replay` with configurable LRU cache
-- **Node timeout** — Per-node and DAG-level timeout support via `CompletableFuture.orTimeout()`; declare via builder `.timeout()` or command `timeout()` method
+- **Node timeout** — Per-node and DAG-level timeout support via a scheduler; declare via builder `.timeout()` or command `timeout()` method
 - **Lightweight retry** — Built-in per-node retry with configurable max attempts and delay — no external dependencies needed
 - **Conditional execution** — `dependIf()` / `dependIfNot()` enable runtime branch selection; result-aware overloads receive the dependency's typed return value
 - **Fallback / default values** — Commands can define `fallback(context, cause)` to return degraded results on failure
@@ -191,7 +191,7 @@ Extensions (SyncCommand-based):
 | **Async (I/O)** | CPU × 8 | CPU × 8 | Unbounded | Network calls, DB queries, file I/O |
 | **Calc (CPU)** | CPU + 1 | CPU + 1 | Unbounded | Computation, transformation, aggregation |
 
-Pools are created on first use with daemon threads that retire after 60s idle; the I/O pool starts at full core size so I/O nodes do not queue behind a small core pool. Queues are unbounded: overload is absorbed as queued work and memory rather than rejected, so a large batch does not fail with `RejectedExecutionException`. For explicit backpressure, supply a bounded pool through `DagFlowExecutor.custom(...)`; its `AbortPolicy` rejects submissions after shutdown.
+Pools are created on first use with daemon threads that retire after 60s idle; the I/O pool starts at full core size so I/O nodes do not queue behind a small core pool. Queues are unbounded: overload is absorbed as queued work and memory rather than rejected, so a large batch does not fail with `RejectedExecutionException`. For explicit backpressure, supply a bounded pool through `DagFlowExecutor.custom(...)`. When a bounded pool rejects a node submission, a configured `fallback(context, cause)` is invoked instead of failing the node; otherwise the node fails with `RejectedExecutionException`.
 
 ## Advanced Usage
 
@@ -746,11 +746,12 @@ public class FetchOrder implements AsyncCommand<OrderContext, Order> {
 }
 ```
 
-- When a node fails (after all retries if retry is configured), `fallback(context, cause)` is invoked
+- When a node fails (after all retries if retry is configured), times out, or is rejected by a bounded executor, `fallback(context, cause)` is invoked
 - If fallback succeeds, the node completes normally with the fallback result
 - Downstream nodes see the fallback result as a normal result
 - If fallback itself throws, the exception propagates as usual
 - `hasFallback()` must return `true` to activate the fallback mechanism
+- Fallback starts at most once per node and runs on a virtual thread so it is not queued behind a saturated node pool; it is not bounded by that pool. When many nodes degrade at once, protect the backup service with a `Bulkhead` or semaphore inside the fallback (the overall DAG remains bounded by `dagTimeout`).
 
 **Combining retry + fallback:**
 
@@ -857,7 +858,7 @@ Run benchmarks yourself:
 
 ## Execution lifecycle and ownership
 
-Reuse a configured `JobBuilder` for concurrent requests and close it when the application stops, or use try-with-resources for one execution. Owned pools are created on first use; replacing them closes the previous configuration. Caller-supplied pools remain caller-owned. Default pools use unbounded queues, so excess submissions queue instead of being rejected; use a bounded caller-supplied pool when backpressure is required. Closing a builder shuts down its owned pools and cancels in-flight runs, including those waiting for a retry, so shutdown does not leave request threads blocked. Node cancellation never interrupts the calling thread when work runs on it (same-thread executors or a saturated `CallerRunsPolicy` pool); timeout fallbacks run on a virtual thread so they are not stuck behind a saturated pool.
+Reuse a configured `JobBuilder` for concurrent requests and close it when the application stops, or use try-with-resources for one execution. Owned pools are created on first use; replacing them closes the previous configuration. Caller-supplied pools remain caller-owned. Default pools use unbounded queues, so excess submissions queue instead of being rejected; use a bounded caller-supplied pool when backpressure is required. Closing a builder shuts down its owned pools (all pools share one wait deadline) and cancels in-flight runs, including those waiting for a retry, so shutdown does not leave request threads blocked. When a work item runs on a caller-owned thread (same-thread executors or a saturated `CallerRunsPolicy` pool), cancellation does not interrupt that thread and clears any interrupt sent by the framework when the task finishes. Timeout fallbacks run on a virtual thread so they are not stuck behind a saturated pool, and are not limited by the node pool's thread count.
 
 DAG timeout starts before root submission. Timeout and cancellation prevent further dependent nodes and retries from starting and interrupt submitted work. `BatchStrategy.ANY` and `AT_LEAST_N` interrupt remaining items after the required successes. Interruption is cooperative: configure request deadlines on clients that do not respond to interruption. Node timeout invokes the configured fallback; the replay state remains `TIMEOUT` and its span records an error, even if fallback returns a value. `failFast(true)` cancels other nodes on failure; the default waits for all nodes.
 

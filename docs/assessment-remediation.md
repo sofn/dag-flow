@@ -66,3 +66,23 @@ The PR review of `fb64798` found that the new cancellation machinery and pool po
 | 13: quadratic task registration | Node tasks, scheduled tasks and batch children use `ConcurrentLinkedQueue` instead of `CopyOnWriteArrayList`. |
 
 `CancellationPlatformSpec` adds coverage on default platform pools, user-supplied pools, same-thread executors and saturated `CallerRunsPolicy` pools for interruption, cancellation, fail-fast, timeout fallback, retries, batch timeouts, builder shutdown and large batches. The two READMEs and this document now describe the unbounded-queue policy consistently.
+
+## Second review follow-up
+
+The review of `d2eef3b` re-tested cancellation and shutdown from cross-thread and concurrent-close angles. This tree fixes:
+
+| Review item | Fix |
+| --- | --- |
+| 1: caller thread still interrupted by scheduler-driven timeout | `NodeTask` records whether an interrupt was sent and clears its own interrupt flag when the task finishes on a caller-owned thread. |
+| 2: close during startup leaves a run waiting | `JobRunner` records early cancellation and publishes `runningNodes` only after every node future exists, then applies the pending cancellation. |
+| 3: fallback started twice and both results lost | `DagNode` allows at most one fallback per node; a timeout while a failure fallback is already running lets that fallback finish. |
+| 4: `close()` waits on its own lock, causing a fixed 5s stall | `DagFlowExecutor.close()` only marks and shuts down pools under the lock, and waits outside it with one shared deadline. |
+| 5: `try-with-resources` `close()` waits 5s per pool for abandoned work | `JobBuilder.close()` passes a zero wait when no run is active, so abandoned non-interruptible work is stopped without delaying shutdown. |
+| 6: Resilience4j `TimeLimiter` does not interrupt the call | `Resilience4jCommand` submits a real `Future` so Resilience4j's `cancel(true)` interrupts the running call; caller interruption cancels the `Future` too. |
+| 7: timeout fallback bypasses the node pool | Documented tradeoff of running fallbacks on virtual threads; use `Bulkhead` or a semaphore inside the fallback to protect the backup service. |
+| 8: bounded pool rejection skips fallback | Node submission and retry rejection call `fallback(context, cause)` when configured; rejected batch items complete their child future exceptionally. |
+| 9: examples published | `dag-flow-examples` no longer declares a Maven publication. |
+| 10: `DynamicDag` rollback residue | `DagNodeFactory.removeNode` also removes the class index entry. |
+| 11: documentation inaccuracies | Both READMEs describe scheduler-based timeouts, bounded-pool rejection fallback, shared close deadlines, caller-interrupt cleanup and the fallback concurrency tradeoff. |
+
+`CancellationFollowUpSpec` and the `Resilience4jDagSpec` timeout regression cover these fixes, including startup/close races and rejection fallback.

@@ -189,7 +189,7 @@ DagFlowCommand<C, R>                  // 基础接口: R run(C context)
 | **Async (I/O)** | CPU × 8 | CPU × 8 | 无界 | 网络调用、数据库查询、文件 I/O |
 | **Calc (CPU)** | CPU + 1 | CPU + 1 | 无界 | 计算、转换、聚合 |
 
-线程池首次使用时按需创建守护线程，空闲 60 秒后回收；I/O 池直接以完整核心线程数启动，避免 I/O 节点在较小的核心池后排队。队列无界：过载时排队并占用内存，而不是拒绝任务，因此大批量不会因 `RejectedExecutionException` 失败。如需显式背压，请通过 `DagFlowExecutor.custom(...)` 提供有界线程池；其 `AbortPolicy` 仅在关闭后拒绝提交。
+线程池首次使用时按需创建守护线程，空闲 60 秒后回收；I/O 池直接以完整核心线程数启动，避免 I/O 节点在较小的核心池后排队。队列无界：过载时排队并占用内存，而不是拒绝任务，因此大批量不会因 `RejectedExecutionException` 失败。如需显式背压，请通过 `DagFlowExecutor.custom(...)` 提供有界线程池。有界线程池满载拒绝节点提交时，若节点配置了 `fallback(context, cause)` 则进入降级，否则节点以 `RejectedExecutionException` 失败。
 
 ## 进阶用法
 
@@ -718,7 +718,7 @@ dag-flow/
 
 ## 执行语义与资源管理
 
-复用配置完成的 `JobBuilder` 处理并发请求，并在应用关闭时调用 `close()`；单次执行使用 try-with-resources。默认线程池首次使用时创建，替换时关闭旧配置，外部传入的池由调用方管理。默认池使用无界队列，多余任务排队而非拒绝；需要背压时请传入有界线程池。关闭 Builder 会关闭自有线程池并取消正在执行（含等待重试）的任务，避免停机时请求线程卡住。节点取消不会中断正在其上执行任务的调用线程（同线程执行器或已满的 `CallerRunsPolicy` 线程池）；超时降级在虚拟线程上运行，不会卡在已满的线程池队列中。
+复用配置完成的 `JobBuilder` 处理并发请求，并在应用关闭时调用 `close()`；单次执行使用 try-with-resources。默认线程池首次使用时创建，替换时关闭旧配置，外部传入的池由调用方管理。默认池使用无界队列，多余任务排队而非拒绝；需要背压时请传入有界线程池。关闭 Builder 会关闭自有线程池（多个池共用一个等待截止时间）并取消正在执行（含等待重试）的任务，避免停机时请求线程卡住。任务运行在调用方线程上时（同线程执行器或已满的 `CallerRunsPolicy` 线程池），取消不会中断该线程，且任务结束时会清除框架自身发出的中断标记。超时降级在虚拟线程上运行，不会卡在已满的线程池队列中，也不受节点线程池线程数限制。
 
 DAG 超时从根节点提交前计时，超时和取消阻止下游节点及重试启动，并中断已提交任务。ANY / AT_LEAST_N 达到所需成功数后中断其余批任务。中断需要客户端配合，不响应中断的客户端必须自行设置请求超时。节点超时调用 fallback，回放仍记录 TIMEOUT，追踪仍记录错误。默认等待其他节点，`failFast(true)` 可开启快速失败。
 
@@ -853,7 +853,8 @@ public class FetchOrder implements AsyncCommand<OrderContext, Order> {
 }
 ```
 
-- 节点失败且重试耗尽后调用 fallback(context, cause)；节点超时也调用 fallback。Error 不进入 fallback。
+- 节点失败且重试耗尽、节点超时或有界线程池拒绝提交时调用 fallback(context, cause)。Error 不进入 fallback。
+- 每个节点最多启动一次 fallback；fallback 在虚拟线程上运行，不会排队等待已满的节点线程池，但也不受该线程池线程数限制。大量节点同时降级时，请在 fallback 内使用 `Bulkhead` 或信号量保护备用服务（整体上限仍由 `dagTimeout` 保证）。
 - fallback 成功时，节点返回降级结果。
 - 下游可将降级结果作为正常结果使用。
 - fallback 自身失败时继续传播异常。
