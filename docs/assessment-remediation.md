@@ -86,3 +86,18 @@ The review of `d2eef3b` re-tested cancellation and shutdown from cross-thread an
 | 11: documentation inaccuracies | Both READMEs describe scheduler-based timeouts, bounded-pool rejection fallback, shared close deadlines, caller-interrupt cleanup and the fallback concurrency tradeoff. |
 
 `CancellationFollowUpSpec` and the `Resilience4jDagSpec` timeout regression cover these fixes, including startup/close races and rejection fallback.
+
+## Third review follow-up
+
+The review of `6b8c299` found a regression with shared executors and edge cases in rejection fallback:
+
+| Review item | Fix |
+| --- | --- |
+| 1: closing a builder sharing a `DagFlowExecutor` hangs or interrupts another builder | Builders only close executors they own (`ownsExecutor`); executors supplied via `executor(...)` remain caller-owned and must be closed by the caller. `close()` on such a builder still cancels its own active runners. |
+| 2: running a closed builder silently returns fallbacks | Rejection from a closed `DagFlowExecutor` or an already-shut-down node pool fails with `RejectedExecutionException`; overload fallback logs a WARN. |
+| 3: late rejection discards a running timeout fallback | Rejection arriving while `stopping` (timeout or cancellation already owns the outcome) is ignored. |
+| 4: failed batches skip fallback | Batch child failures, rejected batch items and `batchParam` errors route through `failBatch`, invoking fallback once unless stopping, failed with `Error` or closed. |
+| 5: TimeLimiter loses trace context | The submitted `Callable` is wrapped with `Context.current()` before submission to the TimeLimiter executor. |
+| 6: README fallback/interrupt wording | Both READMEs clarify that only timeout and rejection fallbacks run on virtual threads, that running work on a caller thread may be interrupted before the interrupt flag is cleared, and the `executor(...)` ownership rule. |
+
+`ExecutorOwnershipSpec` and the TimeLimiter span regression cover these fixes.
