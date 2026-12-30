@@ -113,4 +113,20 @@ class Resilience4jTracingSpec extends Specification {
         nodeSpans.every { it.parentSpanId == dagSpan.spanContext.spanId }
         nodeSpans.every { it.status.statusCode == StatusCode.OK }
     }
+
+    def "TimeLimiter call keeps the node span"() {
+        given:
+        def scheduler = java.util.concurrent.Executors.newScheduledThreadPool(1)
+        def command = new Resilience4jCommand<SimpleContext, Boolean>({ c ->
+            io.opentelemetry.api.trace.Span.current().spanContext.isValid()
+        } as Function).withTimeLimiter(io.github.resilience4j.timelimiter.TimeLimiter.of(java.time.Duration.ofSeconds(2)), scheduler)
+        def builder = new Resilience4jJobBuilder<SimpleContext>()
+
+        expect:
+        builder.addResilience4jNode("limited", command).run(new SimpleContext()).getResult("limited")
+
+        cleanup:
+        builder.close()
+        scheduler.shutdownNow()
+    }
 }
