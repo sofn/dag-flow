@@ -101,3 +101,14 @@ The review of `6b8c299` found a regression with shared executors and edge cases 
 | 6: README fallback/interrupt wording | Both READMEs clarify that only timeout and rejection fallbacks run on virtual threads, that running work on a caller thread may be interrupted before the interrupt flag is cleared, and the `executor(...)` ownership rule. |
 
 `ExecutorOwnershipSpec` and the TimeLimiter span regression cover these fixes.
+
+## Fourth review follow-up
+
+The review of `4eaf180` identified two remaining lifecycle races:
+
+| Review item | Fix |
+| --- | --- |
+| 1: closing a shared executor leaves retry waits or discarded queued tasks hanging | Each run registers a cancellation action with its captured executor and removes it on completion. Shutdown cancels unfinished runs after the shared pool deadline, including on interruption, without closing caller-supplied pools. Registration and shutdown use the same lock, so runs arriving after shutdown starts fail with `RejectedExecutionException`. Notifications run outside the lock; completed runs are removed and the action registry is cleared. Repeated or concurrent close calls leave the shutdown deadline to the first caller. |
+| 2: batch failure racing with timeout discards a running fallback | A batch failure that loses the fallback-start compare-and-set returns immediately, preserving the result of the already-running fallback. Errors, closed executors and failures without fallback still complete exceptionally. |
+
+`ExecutorCloseSpec` uses latches and executor queues to exercise retry waits, discarded work and shutdown boundaries. `BatchFallbackRaceSpec` controls the failure/timeout ordering to verify that the winning fallback result survives without probabilistic stress loops. Both READMEs document direct shared-executor shutdown.
