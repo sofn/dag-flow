@@ -4,6 +4,7 @@ import com.lesofn.dagflow.api.DagFlowCommand;
 import com.lesofn.dagflow.api.context.DagFlowContext;
 import com.lesofn.dagflow.api.function.ConsumerCommand;
 import com.lesofn.dagflow.api.function.FunctionCommand;
+import com.lesofn.dagflow.context.ContextPropagator;
 import com.lesofn.dagflow.error.DagFlowErrorHandler;
 import com.lesofn.dagflow.exception.DagFlowBuildException;
 import com.lesofn.dagflow.executor.DagFlowDefaultExecutor;
@@ -68,6 +69,9 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * Optional DAG-level error handler.
      */
     protected DagFlowErrorHandler<C> errorHandler;
+
+    /** Propagates caller thread context (e.g. MDC) into node execution threads. */
+    protected ContextPropagator contextPropagator;
 
     // ======================== Class-based node registration ========================
 
@@ -376,6 +380,16 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      *
      * @param errorHandler the error handler
      */
+    /**
+     * Set a propagator for thread-bound context (such as SLF4J MDC or custom ThreadLocals).
+     * Use {@link com.lesofn.dagflow.context.ContextPropagator#mdc()} for MDC or compose
+     * multiple propagators with {@link com.lesofn.dagflow.context.ContextPropagator#combine}.
+     */
+    public JobBuilder<C> contextPropagator(ContextPropagator contextPropagator) {
+        this.contextPropagator = java.util.Objects.requireNonNull(contextPropagator, "contextPropagator");
+        return this;
+    }
+
     public JobBuilder<C> onError(DagFlowErrorHandler<C> errorHandler) {
         this.errorHandler = errorHandler;
         return this;
@@ -385,6 +399,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         JobRunner<C> runner = new JobRunner<>();
         runner.setErrorHandler(this.errorHandler);
         runner.setFailFast(this.failFast);
+        runner.setContextPropagator(this.contextPropagator);
         DagFlowExecutor executor = this.dagFlowExecutor;
         // 创建运行时快照：每次 run 使用独立的 DagNode 实例，避免多线程复用 builder 时共享 future/started 状态
         Collection<DagNode<C, ?>> snapshot = nodeFactory.snapshotNodes();

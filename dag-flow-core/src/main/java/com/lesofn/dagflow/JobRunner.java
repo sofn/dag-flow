@@ -2,6 +2,7 @@ package com.lesofn.dagflow;
 
 import com.lesofn.dagflow.api.DagFlowCommand;
 import com.lesofn.dagflow.api.context.DagFlowContext;
+import com.lesofn.dagflow.context.ContextPropagator;
 import com.lesofn.dagflow.error.DagFlowErrorHandler;
 import com.lesofn.dagflow.error.ErrorDecision;
 import com.lesofn.dagflow.exception.DagFlowCycleException;
@@ -40,6 +41,7 @@ public class JobRunner<C extends DagFlowContext> {
     private DagFlowReplay replayRecord;
     private DagFlowErrorHandler<C> errorHandler;
     private boolean failFast;
+    private ContextPropagator contextPropagator;
     private volatile Collection<DagNode<C, ?>> runningNodes = java.util.List.of();
     private volatile boolean cancelled;
 
@@ -50,6 +52,8 @@ public class JobRunner<C extends DagFlowContext> {
     }
 
     void setFailFast(boolean enabled) { failFast = enabled; }
+
+    void setContextPropagator(ContextPropagator propagator) { this.contextPropagator = propagator; }
 
     /**
      * Get the replay record after execution (null if replay was not enabled).
@@ -76,6 +80,9 @@ public class JobRunner<C extends DagFlowContext> {
             throw new DagFlowCycleException("Cycle detected in DAG nodes");
         }
 
+        // Capture thread-bound context once on the caller thread before any node starts.
+        Object contextSnapshot = contextPropagator != null ? contextPropagator.capture() : null;
+
         // Replay collector (null when disabled — zero overhead)
         DagFlowReplayCollector collector = replayEnabled ? new DagFlowReplayCollector() : null;
 
@@ -86,6 +93,7 @@ public class JobRunner<C extends DagFlowContext> {
             for (DagNode<C, ?> node : nodes) {
                 node.setParentTraceContext(dagContext);
                 node.setReplayCollector(collector);
+                node.setContextPropagation(contextPropagator, contextSnapshot);
             }
 
             //Phase 1: 注册所有节点 future，并为有依赖的节点绑定触发链
