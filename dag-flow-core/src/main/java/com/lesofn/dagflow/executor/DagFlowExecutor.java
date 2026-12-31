@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Per-DAG executor configuration.
@@ -18,6 +19,56 @@ import java.util.concurrent.*;
  */
 @Slf4j
 public class DagFlowExecutor implements AutoCloseable {
+
+    private record ExecutionScope(DagFlowExecutor executor, boolean deadlineBounded) {}
+    private static final ThreadLocal<ExecutionScope> CURRENT = new ThreadLocal<>();
+
+    // Control work must not compete with user work for virtual-thread carriers or scheduler threads.
+    private static final ExecutorService CONTROL = Executors.newCachedThreadPool(
+            Thread.ofPlatform().daemon(true).inheritInheritableThreadLocals(false).name("dagflow_control-", 0).factory());
+
+    /** Dispatch timeout, retry and cancellation triggers to shared daemon platform workers. */
+    public static void runControl(Runnable trigger) {
+        CONTROL.execute(trigger);
+    }
+
+    private final AtomicBoolean nestedWarningLogged = new AtomicBoolean();
+
+    /** Preserve the current executor and enclosing deadline while executing node work. */
+    public Runnable contextualize(Runnable work) {
+        return contextualize(work, false);
+    }
+
+    public Runnable contextualize(Runnable work, boolean deadlineBounded) {
+        return () -> {
+            ExecutionScope previous = CURRENT.get();
+            boolean inherited = previous != null && previous.executor() == this && previous.deadlineBounded();
+            CURRENT.set(new ExecutionScope(this, deadlineBounded || inherited));
+            try { work.run(); }
+            finally { if (previous == null) CURRENT.remove(); else CURRENT.set(previous); }
+        };
+    }
+
+    /** Check a nested run with no deadline of its own. */
+    public void checkNestedRun() {
+        checkNestedRun(false);
+    }
+
+    /** Allow shared-platform nesting when either this run or its enclosing run has a DAG deadline. */
+    public boolean checkNestedRun(boolean deadlineBounded) {
+        ExecutionScope current = CURRENT.get();
+        boolean inherited = current != null && current.executor() == this && current.deadlineBounded();
+        if (current != null && current.executor() == this && !Thread.currentThread().isVirtual()) {
+            if (!deadlineBounded && !inherited) {
+                throw new com.lesofn.dagflow.exception.DagFlowBuildException(
+                        "Nested DAG on the same platform executor requires dagTimeout on the inner or outer run");
+            }
+            if (nestedWarningLogged.compareAndSet(false, true)) {
+                log.warn("Nested DAG shares a platform executor; its inner or enclosing DAG deadline bounds pool starvation");
+            }
+        }
+        return inherited;
+    }
 
     private ExecutorService asyncExecutor;
     private ExecutorService calcExecutor;
@@ -66,6 +117,16 @@ public class DagFlowExecutor implements AutoCloseable {
     public static DagFlowExecutor custom(DagFlowExecutorConfig config) {
         return new DagFlowExecutor(config.getAsyncExecutor(), config.getCalcExecutor(),
                 config.getSyncExecutor(), null, new ArrayList<>());
+    }
+
+    /** Transfer ownership of configured pools, so closing this instance also closes them. */
+    public static DagFlowExecutor owned(DagFlowExecutorConfig config) {
+        java.util.Objects.requireNonNull(config, "config");
+        List<ExecutorService> pools = new ArrayList<>();
+        for (ExecutorService pool : new ExecutorService[]{config.getAsyncExecutor(), config.getCalcExecutor(), config.getSyncExecutor()}) {
+            if (pool != null && !pools.contains(pool)) pools.add(pool);
+        }
+        return new DagFlowExecutor(config.getAsyncExecutor(), config.getCalcExecutor(), config.getSyncExecutor(), null, pools);
     }
 
     private static ExecutorService createDefaultAsyncExecutor() {

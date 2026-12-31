@@ -41,6 +41,11 @@ Simplify multi-threaded task orchestration — declare dependencies, and the fra
 - **Serialization** — `DagFlowContext`, `DagFlowReplay`, and `NodeReplayRecord` are `Serializable`
 - **Thread-safe builder** — `JobBuilder.run()` creates per-execution node snapshots; the same builder can be reused concurrently
 - **Error propagation** — Node exceptions propagate as `ExecutionException`; downstream nodes are cancelled
+- **Context propagation** — `contextPropagator(...)` propagates SLF4J MDC (`ContextPropagator.mdc()`) and custom `ThreadLocal`s to node, retry, batch and fallback threads
+- **Lifecycle listener observability** — `listener(...)` receives `START`/`RETRY`/`FALLBACK`/`END` events for metrics and logging; replay and OpenTelemetry spans record retry counts and degradation flags
+- **Batch throttling & partial results** — `maxConcurrency(n)` bounds concurrent batch items; `BatchStrategy.PARTIAL` keeps successful items when others fail
+- **Per-attempt timeout** — `attemptTimeout(Duration)` bounds each attempt individually and retries hung calls without consuming the whole node budget
+- **Optional dependencies** — `dependOptional(...)` lets downstream nodes run even when non-critical upstreams fail, seeing `null` for failed optional results
 
 ## Module Structure
 
@@ -285,7 +290,8 @@ By default, `BatchCommand` waits for **all** sub-tasks to complete. Override `ba
 |---|---|
 | `BatchStrategy.ALL` | Wait for all sub-tasks (default) |
 | `BatchStrategy.ANY` | Return as soon as **1** sub-task completes; cancel the rest |
-| `BatchStrategy.atLeast(n)` | Return as soon as **n** sub-tasks complete; cancel the rest |
+| `BatchStrategy.atLeast(n)` | Return as soon as **n** sub-tasks succeed; cancel the rest |
+| `BatchStrategy.PARTIAL` | Wait for all sub-tasks to finish and return the map of **successful** items (ignoring failed ones). If a non-empty batch has zero successes, the node fails (or runs its fallback). An empty batch returns an empty map. |
 
 ```java
 public class FastBatchFetch implements BatchCommand<MyContext, Long, String> {
@@ -306,6 +312,18 @@ public class FastBatchFetch implements BatchCommand<MyContext, Long, String> {
     }
 }
 ```
+
+#### Batch Concurrency Limit (`maxConcurrency`)
+
+Large batches on virtual threads or unbounded pools otherwise submit every item at once. Bound concurrent in-flight items with `.maxConcurrency(n)`:
+
+```java
+builder.node("recall", recallBatch).maxConcurrency(20);   // at most 20 logical items in flight
+```
+
+Items that have not started are never dispatched once `ANY`/`atLeast(n)` completes, on timeout or on cancellation. `ALL` stops dispatching remaining items on its first final item failure and cancels submitted work before returning the error or invoking fallback.
+
+`maxConcurrency` limits logical in-flight items, including their retries. If a timed-out client ignores interruption, the old physical call may overlap its retry, so downstream request concurrency can exceed that logical limit. Set client-level request deadlines and use a client bulkhead when a strict physical request limit is required.
 
 #### Batch Executor
 
@@ -751,7 +769,7 @@ public class FetchOrder implements AsyncCommand<OrderContext, Order> {
 - Downstream nodes see the fallback result as a normal result
 - If fallback itself throws, the exception propagates as usual
 - `hasFallback()` must return `true` to activate the fallback mechanism
-- Fallback starts at most once per node and also covers batch item failures, rejected batch items and `batchParam` errors. Timeout and rejection fallbacks run on a virtual thread (ordinary failure fallbacks run on the node's execution thread). Because virtual-thread fallbacks are not bounded by the node pool's thread count, protect the backup service with a `Bulkhead` or semaphore inside the fallback when many nodes degrade at once (the overall DAG remains bounded by `dagTimeout`).
+- Fallback starts at most once per node and also covers batch item failures, rejected batch items and `batchParam` errors. Timeout, rejection, stage and supervised-attempt fallbacks run on a virtual thread; ordinary unsupervised failure fallbacks run on the node's execution thread. Because virtual-thread fallbacks are not bounded by the node pool's thread count, protect the backup service with a `Bulkhead` or semaphore inside the fallback when many nodes degrade at once (the overall DAG remains bounded by `dagTimeout`).
 
 **Combining retry + fallback:**
 
@@ -762,6 +780,140 @@ try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
             .run(context);
 }
 ```
+
+
+### Per-Attempt Timeout
+
+`timeout(Duration)` bounds the entire node execution across all attempts. `attemptTimeout(Duration)` bounds **each individual attempt**, enabling "hung call -> interrupt -> retry" behavior:
+
+```java
+try (JobBuilder<MyContext> builder = new JobBuilder<MyContext>()) {
+    builder.node("llm", llmCall)
+           .attemptTimeout(Duration.ofSeconds(3))   // one attempt may take at most 3s
+           .retry(2, Duration.ofMillis(200))         // up to 2 retries after timeout or other retryable failures
+           .run(context);
+}
+```
+
+- A command can also declare `default Duration attemptTimeout()`; builder `.attemptTimeout(...)` overrides it.
+- When an attempt times out, the attempt fails with `java.util.concurrent.TimeoutException`, its running thread is interrupted, and the normal retry / `retryWhen` / fallback policy is applied. Other attempts are unaffected.
+- Supervised attempts execute on the node’s configured executor, preserving its thread type and concurrency limit. A timed-out call that ignores interruption continues occupying its worker; retries need available workers. Configure the client’s own request deadline and a node or DAG timeout to bound the overall request.
+- Node-level `timeout(...)` and `dagTimeout(...)` still cap the total execution budget. Cancellation and node timeout also cancel in-flight attempt waits immediately.
+
+### Optional Dependencies
+
+Use `dependOptional` for non-critical upstream enrichment (e.g. recommendation profile that may be down):
+
+```java
+builder.node("profile", profileFetch)
+       .node("rank", rankCompute).depend("mainInput").dependOptional("profile")
+       .run(context);
+```
+
+`dependOptional` has `String...` (node name) and `Class...` overloads:
+
+- Ordering is preserved: `rank` waits until all required and optional dependencies have **finished** (normally, exceptionally, timed out or cancelled).
+- If `profile` fails, times out or is cancelled without a successful fallback, `rank` still runs and `context.getResult("profile")` returns `null` (`runner.getResult("profile")` also returns `null`). If `profile` succeeds or recovers via its own fallback, `rank` receives that value.
+- Required dependencies still propagate failure normally: if a required dependency fails, the node does not execute and the DAG fails.
+- Failures in an optional subtree do not fail the DAG completion barrier or trigger `failFast(true)` cancellation of unrelated nodes. Output nodes and their required ancestors remain mandatory. When the same edge is declared required and optional, required wins in either declaration order.
+- Optional edges participate in cycle detection. Use `tryGetResult`/`getResultOrDefault` when reading results outside `run()` if needed.
+
+### Context Propagation (MDC and ThreadLocal)
+
+By default, code running on node, retry or fallback threads cannot read the caller's `ThreadLocal` or logging `MDC`. Configure a `ContextPropagator` on the builder:
+
+```java
+import com.lesofn.dagflow.context.ContextPropagator;
+import org.slf4j.MDC;
+
+builder.contextPropagator(ContextPropagator.mdc())                       // SLF4J MDC built-in
+       .node("fetch", ...).run(ctx);
+
+// Combine MDC with custom business ThreadLocals:
+ContextPropagator propagator = ContextPropagator.combine(
+        ContextPropagator.mdc(),
+        ContextPropagator.of(TenantContextHolder.TENANT));
+```
+
+- Built-ins: `MdcContextPropagator` (via `ContextPropagator.mdc()`, or `new MdcContextPropagator()`), `ThreadLocalContextPropagator` (`ContextPropagator.of(threadLocal)` or `new ThreadLocalContextPropagator<>(holder, copier)` for mutable values), and `ContextPropagator.combine(...)`. Implement `ContextPropagator` yourself to integrate other context carriers (e.g. custom trace scopes).
+- Snapshot is captured **once per run** on the thread calling `JobBuilder.run(context)` — so dependent nodes triggered by upstream worker threads still see the original request's MDC/traceId. (The ThreadLocal `copier` detaches the captured snapshot and creates a fresh copy for each unit of work; custom propagators should isolate mutable values inside `wrap`.)
+- Applied to condition predicates, all node attempts, retries, batch items, timeout callbacks and fallbacks. Each worker thread's previous context is restored in `finally` after the unit of work finishes, so pooled threads do not leak context to later tasks. When propagating MDC at runtime, ensure an MDC-capable SLF4J binding (e.g. Logback or Log4j2 SLF4J2 binding) is on the classpath; `slf4j-api` is exposed transitively by `dag-flow-core`.
+
+### Node Listeners and Degradation / Retry Observability
+
+Attach one or more `DagFlowListener`s with `builder.listener(...)`. Each node emits four event types via `onEvent(DagFlowEvent event)`:
+
+| Event type | When | Key fields on `DagFlowEvent` |
+|---|---|---|
+| `START` | Node execution starts (once; skipped nodes do not emit `START`) | `attempt=1`, `nodeName`, `nodeType`, `threadName` |
+| `RETRY` | An attempt failed and a retry is scheduled | `attempt` = upcoming 1-based attempt, `retryCount`, `error` = triggering failure |
+| `FALLBACK` | Fallback has been claimed (after retries exhausted, timeout, batch failure or rejection) | `error` = cause (`TimeoutException` on timeout), `attempt` = attempts started so far |
+| `END` | Node reached its terminal outcome (guaranteed published before `run()` returns) | `state` (`NodeState`), `degraded`, `attempt` (attempts started), `retryCount`, `durationMs`, `error` |
+
+- Listeners are also notified for skipped nodes (`END` with `state == SKIPPED`). Callbacks receive the captured caller context, including END notifications caused by cancellation from another thread. Exceptions thrown by a listener are logged and never interrupt DAG execution or other listeners.
+- Build metrics, structured logs or alerting on this single interface, e.g. track `FALLBACK`/`degraded` rates and retry rates per node name. Keep callbacks fast: the framework waits for terminal notifications before returning the associated run, so slow listeners delay their own request. Timers dispatch timeout, retry and DAG cancellation triggers to a shared cached pool of daemon platform threads, independent of virtual-thread carriers. Those workers expire after 60 seconds idle. Many simultaneous timeouts with blocking listeners can temporarily create many platform threads.
+- **Replay:** `NodeReplayRecord` now exposes `getAttemptCount()`, `getRetryCount()` and `isDegraded()`. Nodes that succeeded via fallback show `degraded = true` (and `[..., DEGRADED]` in `toGantt()`/`toTimeline()`); a node timeout followed by successful fallback still keeps `state = TIMEOUT` alongside `degraded = true`. Fallback execution details are visible even when replay is off via the listener.
+- **OpenTelemetry tracing:** node spans carry `dagflow.attempt.count`, `dagflow.retry.count` and `dagflow.degraded` (when degraded) attributes, plus `dagflow.retry` and `dagflow.fallback` span events (the fallback cause is also recorded as an exception event). A node that degrades via fallback keeps its served status (`OK` for normal-result fallback, `ERROR` for timeout fallback) while `dagflow.degraded` and `dagflow.fallback` make degraded traffic queryable.
+
+### Nonblocking clients and typed references
+
+Use `CompletionStageCommand<C, R>` when a client already returns a `CompletionStage<R>`, or register a function with `stageNode`. The engine waits for the stage's **value** before starting dependents, and releases the invoking executor worker while the stage is pending.
+
+```java
+NodeRef<String> profile = NodeRef.of("profile", String.class);
+builder.stageNode(profile, ctx -> httpClient.fetchProfile(ctx))
+       .node("useProfile", (Function<MyContext, String>) ctx -> ctx.getResult(profile))
+       .depend(profile);
+String value = builder.run(context).getResult(profile);
+```
+
+`NodeRef<R>` carries the name and result class through registration, dependencies and result lookup. A reference with a different result class is rejected when declaring typed dependencies, and served values are checked against the registered class. Use boxed classes for scalar results; collection element types remain subject to Java's type erasure.
+
+Stages participate in retry, fallback, attempt timeout, node timeout and cancellation. The engine cancels the original stage when it implements `Future`; otherwise it cancels `toCompletableFuture()`. Cancellation propagation depends on the client adapter. The `runAsync` method should promptly return its stage; configure deadlines on the actual client too.
+
+### Validation, graph export and nested runs
+
+Call `builder.validate()` before accepting requests to detect cycles, missing graph dependencies, invalid timeout configuration and batch concurrency applied to non-batch commands. It starts no commands or executor workers. `builder.describe()` returns an immutable graph; `builder.toMermaid()` exports it with required arrows and dotted optional edges. Generated IDs keep user node names separate from Mermaid syntax.
+
+An inner synchronous `run()` can share its enclosing platform executor when either the inner or enclosing run has a `dagTimeout` (the legacy builder-wide timeout also counts). The framework logs this pool-starvation warning once per `DagFlowExecutor`. Without either DAG deadline, that shared-platform nesting is rejected. Use separate executors when inner work must make progress independently; virtual threads remain appropriate for cooperative I/O. External pools used directly by commands still require application-level ownership and nesting discipline.
+
+### Bounded backoff
+
+```java
+builder.node("remote", remoteCall)
+       .retry(3, RetryBackoff.exponential(Duration.ofMillis(100), Duration.ofSeconds(2), 0.3));
+```
+
+The initial delay grows exponentially, is capped at the configured maximum, and receives symmetric random jitter (here ±30%). The delay is capped again after jitter. A predicate can be supplied as a third argument to select retryable exceptions. The existing fixed-delay and boolean exponential overloads remain available.
+
+### Automatic replay and Spring-owned executors
+
+For plain Java, `builder.replaySink(sink)` enables replay and sends one completed record to the sink before `run()` returns or throws, including errors handled with `IGNORE`. Sink failures are logged without changing the DAG result.
+
+For Spring, inject `DagFlowJobBuilderFactory` and use `factory.<MyContext>newBuilder()`. It attaches listener beans, a supplied `ContextPropagator`, the Spring-owned shared executor and the replay sink. Closing an individual builder cancels only its own runs; closing the application context shuts down the shared executor and cancels unfinished runs.
+
+```yaml
+dagflow:
+  replay-enabled: true
+  replay-auto-save: true
+  context-propagation-enabled: true  # built-in MDC; custom propagator beans take precedence
+  executor:
+    virtual-threads: false
+    async-threads: 16
+    calc-threads: 4
+    sync-threads: 2
+    queue-capacity: 100             # 0 means unbounded; applies to platform pools
+```
+
+Factory-created builders may call another factory-created service on the shared platform pool when either run has a DAG deadline; for example configure `factory.<MyContext>newBuilder().dagTimeout(Duration.ofSeconds(2))` on the outer service.
+
+A custom `DagFlowExecutor` bean takes precedence. With `virtual-threads=true`, async/calculation work uses virtual threads and the platform pool sizes and queue capacity above are unused. `replay-auto-save=false` records factory-created runs without storing them. Direct `new JobBuilder<>()` instances use their own configuration.
+
+### Spring AI integration
+
+`SpringAiOrchestrationExample` uses Spring AI 2.0.4 streaming models through `CompletionStageCommand`, with two retrieval sources, merged input, per-attempt deadline and a backup model. Run `./gradlew :dag-flow-examples:runSpringAi` after setting `DAGFLOW_AI_BASE_URL` (including `/v1`), `DAGFLOW_AI_API_KEY`, `DAGFLOW_AI_PRIMARY_MODEL` and `DAGFLOW_AI_BACKUP_MODEL`. It is opt-in and is excluded from the all-examples runner.
+
+The integration test uses the real Spring AI HTTP streaming client against a local server: the primary stream never finishes, its subscription is cancelled on timeout, and the backup supplies the answer. Live provider cancellation, billing and token accounting need validation with the deployment's provider; applications can record usage through Spring AI observations and DAG listeners.
 
 ## Project Structure
 
@@ -824,7 +976,7 @@ Platform thread pool vs Virtual threads comparison (Java 21, 8 vCPU):
 
 **Key takeaways:**
 - Virtual threads excel at **I/O-bound** workloads — up to **8.5x faster** with 100 concurrent blocking nodes
-- For **CPU-bound** tasks, performance is comparable (virtual threads add negligible overhead)
+- Use a bounded platform pool for **CPU-bound** tasks: virtual threads share a limited number of carriers, and long computations can delay other virtual-thread work
 - The more concurrent I/O nodes, the greater the advantage of virtual threads over fixed-size thread pools
 
 Run benchmarks yourself:
@@ -858,7 +1010,7 @@ Run benchmarks yourself:
 
 ## Execution lifecycle and ownership
 
-Reuse a configured `JobBuilder` for concurrent requests and close it when the application stops, or use try-with-resources for one execution. Owned pools are created on first use and closed by the builder; a `DagFlowExecutor` supplied via `executor(...)` is caller-owned and may be shared by multiple builders, so the caller must close it (closing one builder never shuts down a shared pool). Default pools use unbounded queues, so excess submissions queue instead of being rejected; use a bounded caller-supplied pool when backpressure is required. Closing a builder cancels its in-flight runs, including those waiting for a retry, and shuts down its owned pools (all pools share one wait deadline) without affecting other builders' runs. When a work item runs on a caller-owned thread (same-thread executors or a saturated `CallerRunsPolicy` pool), cancellation may interrupt the running task, but the framework clears its own interrupt flag when the task finishes so later caller work is unaffected. Timeout fallbacks run on a virtual thread so they are not stuck behind a saturated pool, and are not limited by the node pool's thread count. Rejection fallback applies only when the pool is still open (overload backpressure); running a builder after its pool is shut down fails with `RejectedExecutionException`.
+Reuse a configured `JobBuilder` for concurrent requests and close it when the application stops, or use try-with-resources for one execution. Owned pools are created on first use and closed by the builder; a `DagFlowExecutor` supplied via `executor(...)` is caller-owned and may be shared by multiple builders, so the caller must close it (closing one builder never shuts down a shared pool). Default pools use unbounded queues, so excess submissions queue instead of being rejected; use a bounded caller-supplied pool when backpressure is required. Closing a builder cancels its in-flight runs, including those waiting for a retry, and shuts down its owned pools (all pools share one wait deadline) without affecting other builders' runs. When a work item runs on a caller-owned thread (same-thread executors or a saturated `CallerRunsPolicy` pool), cancellation may interrupt the running task, but the framework clears its own interrupt flag when the task finishes so later caller work is unaffected. Timeout fallbacks run on a virtual thread so they are not stuck behind a saturated pool, and are not limited by the node pool's thread count. Fallbacks and failed-attempt handling that run on virtual threads can still be delayed by busy carriers; avoid CPU-bound work on virtual threads. On Java 21, blocking inside `synchronized` can also pin carriers. Successful blocking attempts with `attemptTimeout` publish their result on the original worker. Rejection fallback applies only when the pool is still open (overload backpressure); running a builder after its pool is shut down fails with `RejectedExecutionException`.
 
 Closing a shared `DagFlowExecutor` waits for its owned pools to finish within the shared deadline (5 seconds by default), then cancels all unfinished DAG runs registered with it, including retry waits and discarded queued work. Cancellation also runs if shutdown is interrupted. Caller-supplied pools remain open. New runs after executor shutdown starts fail with `RejectedExecutionException`.
 
@@ -868,11 +1020,11 @@ DAG timeout starts before root submission. Timeout and cancellation prevent furt
 
 `DynamicDag` shares the execution engine and configuration of `JobBuilder`, including replay, timeout, retry and error handling. Its `addNode`, `funcNode` and `consumerNode` methods require named dependencies to exist and reject duplicate names.
 
-Replay remains available through `context.getReplayRecord()` after `run` throws. The starter replay store requires explicit insertion: inject `DagFlowReplayStore` and call `store.put(context.getReplayRecord())` in a `finally` block around an `enableReplay()` execution. Enabling the replay endpoint alone does not record runs. Protect `/dagflow/replay/**` with application authentication and network access controls; records include node names, thread names and errors. Batch parameters are excluded from tracing by default.
+Replay remains available through `context.getReplayRecord()` after `run` throws. Builders created by the starter’s `DagFlowJobBuilderFactory` automatically record and store replays when `dagflow.replay-enabled=true`. Directly constructed builders can opt in with `replaySink(store::put)` or manually store records from an `enableReplay()` execution. Protect `/dagflow/replay/**` with application authentication and network access controls; records include node names, thread names and errors. Batch parameters are excluded from tracing by default.
 
 ## Publishing and reproducible builds
 
-The documented coordinates are available only after publishing; this project does not claim a Maven Central release. Run `./gradlew publish -PdagflowRepositoryUrl=https://your-repository.example/snapshots` with `DAGFLOW_REPOSITORY_USERNAME` and `DAGFLOW_REPOSITORY_PASSWORD`, or `./gradlew publishToMavenLocal` for local integration. The private repository URL and credentials are deployment configuration.
+The documented coordinates are available only after publishing; this project does not claim a Maven Central release. Source JARs and license/project/SCM POM metadata are included. To build or publish an RC candidate, use `-PdagflowVersion=1.0.0-RC1`; the default remains `1.0-SNAPSHOT`. Run `./gradlew publish -PdagflowRepositoryUrl=https://your-repository.example/snapshots` with `DAGFLOW_REPOSITORY_USERNAME` and `DAGFLOW_REPOSITORY_PASSWORD`, or `./gradlew publishToMavenLocal` for local integration. The private repository URL and credentials are deployment configuration.
 
 CI builds and tests on Java 21 and 25, runs the real benchmark task and examples, and checks Java style. Dependency versions are locked and Gradle's distribution checksum is verified. Regenerate locks for every module when upgrading dependencies:
 
@@ -893,3 +1045,9 @@ The benchmark results above are historical measurements, not guarantees. Measure
 For multiple Spring contexts, bind each builder with `springContext(applicationContext)` before registering bean dependencies. The legacy static SpringContextHolder resolves the most recently injected context.
 
 Generate verification metadata with a fresh `GRADLE_USER_HOME` when updating dependencies, so parent POMs and Gradle module files are included. Run the build with strict verification afterward and let CI validate the fresh-cache dependency graph.
+
+## Randomized lifecycle verification
+
+Run `./gradlew :dag-flow-core:stressTest -PdagflowStressIterations=2000 -PdagflowStressSeed=20261231`. This separate task generates seeded DAG structures combining optional edges, synchronous/asynchronous clients, partial batches, bounded/platform/virtual executors, retry, timeout and cancellation. It checks terminal replay records, one END per node, at most one fallback, event ordering and caller context/interrupt cleanup. The daily workflow runs both Java 21 and 25; failures include the seed and request index for reproduction.
+
+See [roadmap implementation](docs/roadmap-implementation.md) for the capability mapping and deployment-dependent follow-up.

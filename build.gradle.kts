@@ -6,7 +6,7 @@ plugins {
 
 allprojects {
     group = "com.lesofn"
-    version = "1.0-SNAPSHOT"
+    version = providers.gradleProperty("dagflowVersion").getOrElse("1.0-SNAPSHOT")
 }
 
 subprojects {
@@ -24,6 +24,7 @@ subprojects {
     }
 
     configure<JavaPluginExtension> {
+        if (project.name != "dag-flow-examples") withSourcesJar()
         toolchain {
             languageVersion.set(JavaLanguageVersion.of(providers.gradleProperty("dagflowJavaVersion").getOrElse("21").toInt()))
         }
@@ -39,9 +40,9 @@ subprojects {
 
     tasks.withType<Test> {
         useJUnitPlatform {
-            if (name != "benchmark") excludeTags("benchmark")
+            if (name != "benchmark" && name != "stressTest") excludeTags("benchmark", "stress")
         }
-        finalizedBy(tasks.named("jacocoTestReport"))
+        if (name == "test") finalizedBy(tasks.named("jacocoTestReport"))
     }
 
     tasks.withType<JacocoReport> {
@@ -63,6 +64,16 @@ subprojects {
         testLogging {
             showStandardStreams = true
         }
+    }
+
+    tasks.register<Test>("stressTest") {
+        description = "Run seeded randomized DAG combinations"
+        group = "verification"
+        testClassesDirs = project.the<SourceSetContainer>()["test"].output.classesDirs
+        classpath = project.the<SourceSetContainer>()["test"].runtimeClasspath
+        useJUnitPlatform { includeTags("stress") }
+        systemProperty("dagflow.stress.iterations", providers.gradleProperty("dagflowStressIterations").getOrElse("2000"))
+        systemProperty("dagflow.stress.seed", providers.gradleProperty("dagflowStressSeed").getOrElse("20261231"))
     }
 
     dependencies {
@@ -92,7 +103,27 @@ subprojects {
     if (project.name != "dag-flow-examples") {
         configure<PublishingExtension> {
             publications {
-                create<MavenPublication>("mavenJava") { from(components["java"]) }
+                create<MavenPublication>("mavenJava") {
+                    from(components["java"])
+                    pom {
+                        name.set(project.name)
+                        description.set("Request-scoped DAG orchestration with parallel execution, resilience and observability")
+                        url.set("https://github.com/sofn/dag-flow")
+                        licenses {
+                            license {
+                                name.set("Apache License, Version 2.0")
+                                url.set("https://www.apache.org/licenses/LICENSE-2.0.txt")
+                            }
+                        }
+                        scm {
+                            url.set("https://github.com/sofn/dag-flow")
+                            connection.set("scm:git:https://github.com/sofn/dag-flow.git")
+                        }
+                        developers {
+                            developer { id.set("sofn"); name.set("sofn") }
+                        }
+                    }
+                }
             }
             providers.gradleProperty("dagflowRepositoryUrl").orNull?.let { repositoryUrl ->
                 repositories {

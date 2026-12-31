@@ -136,4 +136,4 @@ The final review of `eb7909f` found four nonblocking integration and cancellatio
 
 The DAG timeout interruption regression waits for business-task startup and holds the task active with a latch before checking interruption, exception wrapping and downstream side effects.
 
-The report's longer-term recommendations remain follow-up work: add periodic randomized DAG combinations and consolidate node terminal state into one atomic state.
+The report identified periodic randomized DAG combinations and an atomic node outcome as follow-up work. The request-orchestration roadmap change implements both; see [roadmap implementation](roadmap-implementation.md).

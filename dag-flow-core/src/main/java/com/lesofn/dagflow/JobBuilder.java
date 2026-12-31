@@ -1,13 +1,22 @@
 package com.lesofn.dagflow;
 
 import com.lesofn.dagflow.api.DagFlowCommand;
+import com.lesofn.dagflow.api.CompletionStageCommand;
+import com.lesofn.dagflow.api.NodeRef;
+import com.lesofn.dagflow.api.RetryBackoff;
+import com.lesofn.dagflow.model.DagGraph;
+import com.lesofn.dagflow.model.DagNodeCheck;
+import com.lesofn.dagflow.exception.DagFlowCycleException;
+import com.lesofn.dagflow.replay.DagFlowReplaySink;
 import com.lesofn.dagflow.api.context.DagFlowContext;
 import com.lesofn.dagflow.api.function.ConsumerCommand;
 import com.lesofn.dagflow.api.function.FunctionCommand;
+import com.lesofn.dagflow.context.ContextPropagator;
 import com.lesofn.dagflow.error.DagFlowErrorHandler;
 import com.lesofn.dagflow.exception.DagFlowBuildException;
 import com.lesofn.dagflow.executor.DagFlowDefaultExecutor;
 import com.lesofn.dagflow.executor.DagFlowExecutor;
+import com.lesofn.dagflow.listener.DagFlowListener;
 import com.lesofn.dagflow.model.DagNode;
 import com.lesofn.dagflow.model.DagNodeFactory;
 
@@ -57,6 +66,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * Whether replay recording is enabled
      */
     protected boolean replayEnabled;
+    private DagFlowReplaySink replaySink;
 
     /**
      * DAG-level timeout for the entire execution
@@ -68,6 +78,12 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * Optional DAG-level error handler.
      */
     protected DagFlowErrorHandler<C> errorHandler;
+
+    /** Propagates caller thread context (e.g. MDC) into node execution threads. */
+    protected ContextPropagator contextPropagator;
+
+    /** Listeners notified of node start, retry, fallback and end events. */
+    private final java.util.List<DagFlowListener> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     // ======================== Class-based node registration ========================
 
@@ -171,6 +187,34 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return this;
     }
 
+    /** Register a typed command and validate its served result against the reference type. */
+    public <R> JobBuilder<C> node(NodeRef<R> reference, DagFlowCommand<C, R> command) {
+        node(reference.name(), command);
+        currentNode.setResultType(reference.type());
+        return this;
+    }
+
+    /** Typed function registration; incompatible function results fail at compile time. */
+    public <R> JobBuilder<C> node(NodeRef<R> reference, Function<C, R> function) {
+        node(reference.name(), function);
+        currentNode.setResultType(reference.type());
+        return this;
+    }
+
+    /** Invoke a nonblocking client and make its completed value available to dependent nodes. */
+    public <R> JobBuilder<C> stageNode(String name, Function<C, ? extends java.util.concurrent.CompletionStage<R>> function) {
+        java.util.Objects.requireNonNull(function, "function");
+        return node(name, new CompletionStageCommand<C, R>() {
+            @Override public java.util.concurrent.CompletionStage<R> runAsync(C context) { return function.apply(context); }
+        });
+    }
+
+    public <R> JobBuilder<C> stageNode(NodeRef<R> reference, Function<C, ? extends java.util.concurrent.CompletionStage<R>> function) {
+        stageNode(reference.name(), function);
+        currentNode.setResultType(reference.type());
+        return this;
+    }
+
     // ======================== Dependency declaration ========================
 
     @SafeVarargs
@@ -183,12 +227,59 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return this;
     }
 
+    public JobBuilder<C> depend(NodeRef<?>... references) {
+        verifyReferences(references);
+        return depend(Arrays.stream(references).map(NodeRef::name).toArray(String[]::new));
+    }
+
+    public JobBuilder<C> dependOptional(NodeRef<?>... references) {
+        verifyReferences(references);
+        return dependOptional(Arrays.stream(references).map(NodeRef::name).toArray(String[]::new));
+    }
+
+    private void verifyReferences(NodeRef<?>[] references) {
+        for (NodeRef<?> reference : references) {
+            DagNode<C, ?> node = nodeFactory.getByNodeName(reference.name());
+            if (node.getResultType() != reference.type()) throw new DagFlowBuildException("Mismatched typed reference: " + reference.name());
+        }
+    }
+
     public JobBuilder<C> depend(String... depends) {
         if (this.currentNode == null) {
             throw new DagFlowBuildException("please add node");
         }
         //解析Builder中定义的依赖
         this.currentNode.addDepends(Arrays.stream(depends).map(nodeFactory::getByNodeName).collect(Collectors.toList()));
+        return this;
+    }
+
+    /**
+     * Declare optional dependencies by node name. The current node waits for them to finish,
+     * but still executes if they fail, time out or are cancelled. Inside the node (and in result
+     * lookups via {@link JobRunner#getResult(String)}), a failed optional dependency's result is null.
+     * Upstream nodes that succeeded (or succeeded via their own fallback) provide their normal result.
+     * Optional edges participate in cycle detection and execution ordering.
+     */
+    public JobBuilder<C> dependOptional(String... depends) {
+        if (this.currentNode == null) {
+            throw new DagFlowBuildException("please add node");
+        }
+        for (String depName : depends) {
+            DagNode<C, ?> depNode = nodeFactory.getByNodeName(depName);
+            this.currentNode.addOptionalDepend(depNode);
+        }
+        return this;
+    }
+
+    /** Declare optional dependencies by command class (auto-creating unregistered classes like depend(Class...)). */
+    public JobBuilder<C> dependOptional(Class<? extends DagFlowCommand<C, ?>>... depends) {
+        if (this.currentNode == null) {
+            throw new DagFlowBuildException("please add node");
+        }
+        for (Class<? extends DagFlowCommand<C, ?>> depClass : depends) {
+            DagNode<C, ?> depNode = nodeFactory.findOrCreateByClass(depClass);
+            this.currentNode.addOptionalDepend(depNode);
+        }
         return this;
     }
 
@@ -288,6 +379,25 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
     }
 
     /**
+     * Set per-attempt timeout for the current node. Each attempt (initial or retry) that exceeds
+     * this duration fails with {@link java.util.concurrent.TimeoutException}, its running thread is
+     * interrupted, and the configured retry/fallback policy is applied. Independent from the
+     * overall node {@link #timeout(Duration)} budget. Builder value overrides command's attemptTimeout().
+     *
+     * @param timeout per-attempt timeout, must be positive
+     */
+    public JobBuilder<C> attemptTimeout(Duration timeout) {
+        if (this.currentNode == null) {
+            throw new DagFlowBuildException("please add node");
+        }
+        if (timeout == null || timeout.isZero() || timeout.isNegative()) {
+            throw new IllegalArgumentException("attemptTimeout must be positive");
+        }
+        this.currentNode.setAttemptTimeout(timeout);
+        return this;
+    }
+
+    /**
      * Set retry policy for the current node.
      *
      * @param maxRetries maximum number of retries (must be > 0)
@@ -300,6 +410,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         if (maxRetries < 0 || delay == null || delay.isNegative()) throw new IllegalArgumentException("Invalid retry policy");
         this.currentNode.setMaxRetries(maxRetries);
         this.currentNode.setRetryDelay(delay);
+        this.currentNode.setRetryBackoff(null);
         return this;
     }
 
@@ -308,6 +419,35 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         retry(maxRetries, delay);
         this.currentNode.setRetryWhen(java.util.Objects.requireNonNull(retryWhen));
         this.currentNode.setExponentialBackoff(exponentialBackoff);
+        return this;
+    }
+
+    /** Bounded, optionally jittered retry policy. */
+    public JobBuilder<C> retry(int count, RetryBackoff backoff) {
+        return retry(count, backoff, failure -> true);
+    }
+
+    public JobBuilder<C> retry(int count, RetryBackoff backoff, Predicate<Throwable> predicate) {
+        java.util.Objects.requireNonNull(backoff, "backoff");
+        retry(count, backoff.initialDelay(), predicate, false);
+        currentNode.setRetryBackoff(backoff);
+        return this;
+    }
+
+    /**
+     * Limit the number of concurrent in-flight items for the current BatchCommand node.
+     * Prevents large batches on virtual threads or unbounded pools from overwhelming downstream services.
+     *
+     * @param maxConcurrency maximum concurrent items, must be >= 1
+     */
+    public JobBuilder<C> maxConcurrency(int maxConcurrency) {
+        if (this.currentNode == null) {
+            throw new DagFlowBuildException("please add node");
+        }
+        if (maxConcurrency < 1) {
+            throw new IllegalArgumentException("maxConcurrency must be >= 1");
+        }
+        this.currentNode.setMaxConcurrency(maxConcurrency);
         return this;
     }
 
@@ -349,10 +489,13 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return this;
     }
 
-    /**
-     * Enable replay recording. After execution, call {@code runner.getReplayRecord()}
-     * to access timing data and render Gantt charts / timelines.
-     */
+    /** Enable recording and automatically store completed runs, including failed and cancelled runs. */
+    public JobBuilder<C> replaySink(DagFlowReplaySink sink) {
+        this.replaySink = java.util.Objects.requireNonNull(sink, "sink");
+        return enableReplay();
+    }
+
+    /** Enable replay recording; inspect {@code runner.getReplayRecord()} after execution. */
     public JobBuilder<C> enableReplay() {
         this.replayEnabled = true;
         return this;
@@ -368,35 +511,91 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return this;
     }
 
-    /**
-     * Set a DAG-level error handler. When a node fails or the DAG times out,
-     * the handler is called with the context and root cause.
-     * Returning {@link com.lesofn.dagflow.error.ErrorDecision#IGNORE} will
-     * suppress the exception and return the runner with partial results.
-     *
-     * @param errorHandler the error handler
-     */
+    /** Register a listener for node start, retry, fallback and end events. */
+    public JobBuilder<C> listener(DagFlowListener listener) {
+        this.listeners.add(java.util.Objects.requireNonNull(listener, "listener"));
+        return this;
+    }
+
+    /** Register several listeners at once. */
+    public JobBuilder<C> listeners(Collection<? extends DagFlowListener> listeners) {
+        for (DagFlowListener listener : listeners) {
+            listener(listener);
+        }
+        return this;
+    }
+
+    /** Capture caller context once per run and restore each worker after user work. */
+    public JobBuilder<C> contextPropagator(ContextPropagator contextPropagator) {
+        this.contextPropagator = java.util.Objects.requireNonNull(contextPropagator, "contextPropagator");
+        return this;
+    }
+
+    /** Handle the DAG root failure; IGNORE serves partial results. */
     public JobBuilder<C> onError(DagFlowErrorHandler<C> errorHandler) {
         this.errorHandler = errorHandler;
         return this;
     }
 
+    /** Validate definitions without starting user commands or creating executor threads. */
+    public JobBuilder<C> validate() {
+        Collection<DagNode<C, ?>> nodes = nodeFactory.getNodes();
+        java.util.Set<DagNode<C, ?>> registered = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        registered.addAll(nodes);
+        for (DagNode<C, ?> node : nodes) {
+            if (node.getName() == null || node.getName().isBlank() || node.getInstance() == null) {
+                throw new DagFlowBuildException("Node needs a name and command");
+            }
+            for (DagNode<C, ?> dependency : node.getDepends()) {
+                if (!registered.contains(dependency)) throw new DagFlowBuildException("Unregistered dependency for " + node.getName());
+            }
+            if (node.getMaxConcurrency() > 0 && !(node.getInstance() instanceof com.lesofn.dagflow.api.BatchCommand)) {
+                throw new DagFlowBuildException("maxConcurrency requires a BatchCommand: " + node.getName());
+            }
+            validateTimeout(node.getTimeout() != null ? node.getTimeout() : node.getInstance().timeout());
+            validateTimeout(node.getAttemptTimeout() != null ? node.getAttemptTimeout() : node.getInstance().attemptTimeout());
+        }
+        validateTimeout(dagTimeout);
+        if (DagNodeCheck.hasCycle(nodes)) throw new DagFlowCycleException("Cycle detected in DAG nodes");
+        return this;
+    }
+
+    private static void validateTimeout(Duration timeout) {
+        if (timeout != null && (timeout.isZero() || timeout.isNegative())) throw new IllegalArgumentException("Timeout must be positive");
+    }
+
+    public DagGraph describe() {
+        validate();
+        return new DagGraph(nodeFactory.getNodes().stream().map(node -> new DagGraph.Node(node.getName(), node.getCommandType(),
+                node.getDepends().stream().map(DagNode::getName).toList(),
+                node.getDepends().stream().filter(node::isOptionalDepend).map(DagNode::getName).toList())).toList());
+    }
+
+    public String toMermaid() { return describe().toMermaid(); }
+
     public JobRunner<C> run(C context) throws ExecutionException, InterruptedException {
+        validate();
         JobRunner<C> runner = new JobRunner<>();
         runner.setErrorHandler(this.errorHandler);
         runner.setFailFast(this.failFast);
+        runner.setContextPropagator(this.contextPropagator);
+        runner.setListeners(this.listeners);
+        runner.setReplaySink(this.replaySink);
         DagFlowExecutor executor = this.dagFlowExecutor;
+        Duration effectiveDagTimeout = this.dagTimeout;
+        if (effectiveDagTimeout == null && this.timeoutMillis > 0) {
+            effectiveDagTimeout = Duration.ofMillis(this.timeoutMillis);
+        }
+        boolean inheritedDeadline = executor != null && executor.checkNestedRun(effectiveDagTimeout != null);
+        boolean deadlineBounded = effectiveDagTimeout != null || inheritedDeadline;
         // 创建运行时快照：每次 run 使用独立的 DagNode 实例，避免多线程复用 builder 时共享 future/started 状态
         Collection<DagNode<C, ?>> snapshot = nodeFactory.snapshotNodes();
         snapshot.forEach(node -> {
             node.init();
             node.setDagFlowExecutor(executor);
             node.setExecutorOverride(executorOverride);
+            node.setDagTimeoutBounded(deadlineBounded);
         });
-        Duration effectiveDagTimeout = this.dagTimeout;
-        if (effectiveDagTimeout == null && this.timeoutMillis > 0) {
-            effectiveDagTimeout = Duration.ofMillis(this.timeoutMillis);
-        }
         Runnable cancelOnClose = runner::cancel;
         activeRunners.add(runner);
         try {

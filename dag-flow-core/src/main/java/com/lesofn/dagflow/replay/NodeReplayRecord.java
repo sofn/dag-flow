@@ -23,6 +23,9 @@ public class NodeReplayRecord implements Serializable {
     private final boolean success;
     private final String errorMessage;
     private final com.lesofn.dagflow.model.NodeState state;
+    private final int attemptCount;
+    private final int retryCount;
+    private final boolean degraded;
 
     public com.lesofn.dagflow.model.NodeState getState() {
         return state != null ? state : success ? com.lesofn.dagflow.model.NodeState.SUCCESS : com.lesofn.dagflow.model.NodeState.FAILED;
@@ -40,6 +43,14 @@ public class NodeReplayRecord implements Serializable {
     public NodeReplayRecord(String nodeName, String nodeType, String threadName, List<String> dependencies,
                             long startTimeMs, long endTimeMs, long startOffsetMs, long endOffsetMs,
                             boolean success, String errorMessage, com.lesofn.dagflow.model.NodeState state) {
+        this(nodeName, nodeType, threadName, dependencies, startTimeMs, endTimeMs, startOffsetMs, endOffsetMs,
+                success, errorMessage, state, 0, 0, false);
+    }
+
+    public NodeReplayRecord(String nodeName, String nodeType, String threadName, List<String> dependencies,
+                            long startTimeMs, long endTimeMs, long startOffsetMs, long endOffsetMs,
+                            boolean success, String errorMessage, com.lesofn.dagflow.model.NodeState state,
+                            int attemptCount, int retryCount, boolean degraded) {
         this.state = state;
         this.nodeName = nodeName;
         this.nodeType = nodeType;
@@ -51,6 +62,24 @@ public class NodeReplayRecord implements Serializable {
         this.endOffsetMs = endOffsetMs;
         this.success = success;
         this.errorMessage = errorMessage;
+        this.attemptCount = attemptCount;
+        this.retryCount = retryCount;
+        this.degraded = degraded;
+    }
+
+    /** Total attempts started (0 for skipped nodes; sum over items for batch nodes). */
+    public int getAttemptCount() {
+        return attemptCount;
+    }
+
+    /** Number of retry attempts triggered. */
+    public int getRetryCount() {
+        return retryCount;
+    }
+
+    /** True when the node result was produced by its fallback. */
+    public boolean isDegraded() {
+        return degraded;
     }
 
     public String getNodeName() {

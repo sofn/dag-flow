@@ -275,6 +275,7 @@ public class DagNodeFactory<C extends DagFlowContext> {
             // 清除其他节点对被移除节点的依赖引用
             for (DagNode<C, ?> node : nodeNameMap.values()) {
                 node.getDepends().remove(removed);
+                node.getOptionalDependNames().remove(nodeName);
             }
         }
     }
@@ -297,11 +298,15 @@ public class DagNodeFactory<C extends DagFlowContext> {
             copy.setClazz((Class) original.getClazz());
             copy.setInstance((DagFlowCommand) original.getInstance());
             copy.setTimeoutMillis(original.getTimeoutMillis());
+            copy.setMaxConcurrency(original.getMaxConcurrency());
             copy.setTimeout(original.getTimeout());
+            copy.setAttemptTimeout(original.getAttemptTimeout());
             copy.setMaxRetries(original.getMaxRetries());
             copy.setRetryDelay(original.getRetryDelay());
             copy.setRetryWhen(original.getRetryWhen());
             copy.setExponentialBackoff(original.isExponentialBackoff());
+            copy.setRetryBackoff(original.getRetryBackoff());
+            copy.setResultType(original.getResultType());
             copy.setCondition(original.getCondition());
             oldToNew.put(original, copy);
         }
@@ -314,6 +319,7 @@ public class DagNodeFactory<C extends DagFlowContext> {
                     copy.addDepend(depCopy);
                 }
             }
+            copy.getOptionalDependNames().addAll((Set<String>) original.getOptionalDependNames());
         }
 
         return (Collection<DagNode<C, ?>>) (Collection) originals.stream().map(oldToNew::get).toList();

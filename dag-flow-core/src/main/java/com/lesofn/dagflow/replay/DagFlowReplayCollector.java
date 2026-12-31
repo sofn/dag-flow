@@ -1,5 +1,9 @@
 package com.lesofn.dagflow.replay;
 
+import com.lesofn.dagflow.listener.DagFlowEvent;
+import com.lesofn.dagflow.listener.DagFlowListener;
+import com.lesofn.dagflow.model.NodeState;
+
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -12,7 +16,7 @@ import java.util.stream.Collectors;
  *
  * @author sofn
  */
-public class DagFlowReplayCollector {
+public class DagFlowReplayCollector implements DagFlowListener {
 
     private final String id;
     private final long dagStartNanos;
@@ -66,12 +70,38 @@ public class DagFlowReplayCollector {
     }
 
     public void onNodeEnd(String nodeName, com.lesofn.dagflow.model.NodeState state, Throwable error) {
+        onNodeEnd(nodeName, state, error, 0, 0, false);
+    }
+
+    private void onNodeEnd(String nodeName, NodeState state, Throwable error, int attemptCount, int retryCount, boolean degraded) {
         NodeEntry entry = entries.get(nodeName);
         if (entry != null && entry.endNanos == 0) {
             entry.endNanos = System.nanoTime();
-            entry.success = state == com.lesofn.dagflow.model.NodeState.SUCCESS || state == com.lesofn.dagflow.model.NodeState.SKIPPED;
+            entry.success = state == NodeState.SUCCESS || state == NodeState.SKIPPED;
             entry.state = state;
             entry.errorMessage = error != null ? error.getMessage() : null;
+            entry.attemptCount = attemptCount;
+            entry.retryCount = retryCount;
+            entry.degraded = degraded;
+        }
+    }
+
+    /**
+     * Built on the public {@link DagFlowListener} contract: START records worker thread timing,
+     * END records the final state, attempts, retries and degradation flag.
+     */
+    @Override
+    public void onEvent(DagFlowEvent event) {
+        if (event == null || event.getNodeName() == null) return;
+        if (event.getType() == DagFlowEvent.Type.START) {
+            NodeEntry entry = entries.get(event.getNodeName());
+            if (entry != null && entry.startNanos == 0) {
+                entry.startNanos = System.nanoTime();
+                entry.threadName = event.getThreadName();
+            }
+        } else if (event.getType() == DagFlowEvent.Type.END) {
+            onNodeEnd(event.getNodeName(), event.getState(), event.getError(),
+                    event.getAttempt(), event.getRetryCount(), event.isDegraded());
         }
     }
 
@@ -110,7 +140,8 @@ public class DagFlowReplayCollector {
                     startMs, endMs,
                     startOffsetMs, endOffsetMs,
                     entry.success,
-                    entry.errorMessage, entry.state
+                    entry.errorMessage, entry.state,
+                    entry.attemptCount, entry.retryCount, entry.degraded
             ));
         }
 
@@ -131,5 +162,8 @@ public class DagFlowReplayCollector {
         volatile boolean success;
         volatile com.lesofn.dagflow.model.NodeState state = com.lesofn.dagflow.model.NodeState.WAITING;
         volatile String errorMessage;
+        volatile int attemptCount;
+        volatile int retryCount;
+        volatile boolean degraded;
     }
 }

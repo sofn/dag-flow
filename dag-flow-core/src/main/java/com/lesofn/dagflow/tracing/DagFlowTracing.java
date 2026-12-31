@@ -8,6 +8,7 @@ import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
+import lombok.extern.slf4j.Slf4j;
 
 /**
  * dag-flow OpenTelemetry 链路追踪工具类
@@ -19,6 +20,7 @@ import io.opentelemetry.context.Context;
  *
  * @author sofn
  */
+@Slf4j
 public final class DagFlowTracing {
 
     public static final String INSTRUMENTATION_NAME = "dag-flow";
@@ -30,6 +32,11 @@ public final class DagFlowTracing {
     public static final AttributeKey<String> ATTR_NODE_TYPE = AttributeKey.stringKey("dagflow.node.type");
     public static final AttributeKey<Long> ATTR_BATCH_SIZE = AttributeKey.longKey("dagflow.batch.size");
     public static final AttributeKey<String> ATTR_BATCH_PARAM = AttributeKey.stringKey("dagflow.batch.param");
+    public static final AttributeKey<Long> ATTR_RETRY_COUNT = AttributeKey.longKey("dagflow.retry.count");
+    public static final AttributeKey<Long> ATTR_ATTEMPT_COUNT = AttributeKey.longKey("dagflow.attempt.count");
+    public static final AttributeKey<Boolean> ATTR_DEGRADED = AttributeKey.booleanKey("dagflow.degraded");
+    public static final AttributeKey<Long> ATTR_ATTEMPT = AttributeKey.longKey("dagflow.attempt");
+    public static final AttributeKey<Long> ATTR_BATCH_FAILED = AttributeKey.longKey("dagflow.batch.failed");
 
     private static volatile OpenTelemetry openTelemetry;
 
@@ -92,13 +99,43 @@ public final class DagFlowTracing {
                 .startSpan();
     }
 
+    /** Record a retry event on the node span. */
+    public static void recordRetry(Span span, long upcomingAttempt) {
+        if (span != null) {
+            span.setAttribute(ATTR_ATTEMPT, upcomingAttempt);
+            span.addEvent("dagflow.retry");
+        }
+    }
+
+    /** Record a fallback (degradation) event on the node span. */
+    public static void recordFallback(Span span, Throwable cause) {
+        if (span != null) {
+            span.setAttribute(ATTR_DEGRADED, true);
+            span.addEvent("dagflow.fallback");
+            if (cause != null) span.recordException(cause);
+        }
+    }
+
+    /** Populate final attempt/retry/degradation summary attributes on the node span. */
+    public static void markSummary(Span span, long attemptCount, long retryCount, boolean degraded) {
+        if (span != null) {
+            span.setAttribute(ATTR_ATTEMPT_COUNT, attemptCount);
+            span.setAttribute(ATTR_RETRY_COUNT, retryCount);
+            if (degraded) span.setAttribute(ATTR_DEGRADED, true);
+        }
+    }
+
     /**
      * 成功结束 Span
      */
     public static void endSpanOk(Span span) {
         if (span != null) {
-            span.setStatus(StatusCode.OK);
-            span.end();
+            try {
+                span.setStatus(StatusCode.OK);
+                span.end();
+            } catch (RuntimeException failure) {
+                log.warn("DagFlow span completion failed", failure);
+            }
         }
     }
 
@@ -107,9 +144,13 @@ public final class DagFlowTracing {
      */
     public static void endSpanError(Span span, Throwable error) {
         if (span != null) {
-            span.setStatus(StatusCode.ERROR, error.getMessage());
-            span.recordException(error);
-            span.end();
+            try {
+                span.setStatus(StatusCode.ERROR, error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
+                span.recordException(error);
+                span.end();
+            } catch (RuntimeException failure) {
+                log.warn("DagFlow span completion failed", failure);
+            }
         }
     }
 }

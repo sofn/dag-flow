@@ -1,11 +1,16 @@
 package com.lesofn.dagflow;
 
 import com.lesofn.dagflow.api.DagFlowCommand;
+import com.lesofn.dagflow.api.NodeRef;
+import com.lesofn.dagflow.replay.DagFlowReplaySink;
 import com.lesofn.dagflow.api.context.DagFlowContext;
+import com.lesofn.dagflow.context.ContextPropagator;
 import com.lesofn.dagflow.error.DagFlowErrorHandler;
 import com.lesofn.dagflow.error.ErrorDecision;
+import com.lesofn.dagflow.executor.DagFlowExecutor;
 import com.lesofn.dagflow.exception.DagFlowCycleException;
 import com.lesofn.dagflow.exception.DagFlowRunException;
+import com.lesofn.dagflow.listener.DagFlowListener;
 import com.lesofn.dagflow.model.DagNode;
 import com.lesofn.dagflow.model.DagNodeCheck;
 import com.lesofn.dagflow.model.DagNodeFactory;
@@ -18,6 +23,7 @@ import io.opentelemetry.context.Scope;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -38,8 +44,12 @@ public class JobRunner<C extends DagFlowContext> {
     private final Map<String, CompletableFuture<?>> futureMap = new HashMap<>();
     private final Map<Class<?>, String> classNodeNameMap = new HashMap<>();
     private DagFlowReplay replayRecord;
+    private DagFlowReplaySink replaySink;
     private DagFlowErrorHandler<C> errorHandler;
     private boolean failFast;
+    private ContextPropagator contextPropagator;
+    private List<DagFlowListener> listeners = List.of();
+    private java.util.Set<String> optionalDepNames = java.util.Set.of();
     private volatile Collection<DagNode<C, ?>> runningNodes = java.util.List.of();
     private volatile boolean cancelled;
 
@@ -49,7 +59,15 @@ public class JobRunner<C extends DagFlowContext> {
         runningNodes.forEach(DagNode::cancel);
     }
 
+    void setReplaySink(DagFlowReplaySink sink) { this.replaySink = sink; }
+
     void setFailFast(boolean enabled) { failFast = enabled; }
+
+    void setContextPropagator(ContextPropagator propagator) { this.contextPropagator = propagator; }
+
+    void setListeners(List<DagFlowListener> listeners) {
+        this.listeners = listeners == null ? List.of() : new ArrayList<>(listeners);
+    }
 
     /**
      * Get the replay record after execution (null if replay was not enabled).
@@ -76,8 +94,19 @@ public class JobRunner<C extends DagFlowContext> {
             throw new DagFlowCycleException("Cycle detected in DAG nodes");
         }
 
+        // Capture thread-bound context once on the caller thread before any node starts.
+        Object contextSnapshot = contextPropagator != null ? contextPropagator.capture() : null;
+
         // Replay collector (null when disabled — zero overhead)
         DagFlowReplayCollector collector = replayEnabled ? new DagFlowReplayCollector() : null;
+        List<DagFlowListener> runListeners;
+        if (collector != null) {
+            List<DagFlowListener> combined = new ArrayList<>(listeners);
+            combined.add(collector);
+            runListeners = List.copyOf(combined);
+        } else {
+            runListeners = List.copyOf(listeners);
+        }
 
         Span dagSpan = DagFlowTracing.startDagSpan(nodes.size());
         Context dagContext = Context.current().with(dagSpan);
@@ -85,8 +114,26 @@ public class JobRunner<C extends DagFlowContext> {
             //设置 OTel 父上下文到每个节点
             for (DagNode<C, ?> node : nodes) {
                 node.setParentTraceContext(dagContext);
-                node.setReplayCollector(collector);
+                node.setListeners(runListeners);
+                node.setContextPropagation(contextPropagator, contextSnapshot);
             }
+
+            // Outputs are mandatory. Follow only required edges from each output; an optional
+            // subtree (including its required ancestors) cannot fail the whole request.
+            java.util.Set<DagNode<C, ?>> consumed = new java.util.HashSet<>();
+            nodes.forEach(node -> consumed.addAll(node.getDepends()));
+            java.util.Set<DagNode<C, ?>> mandatory = new java.util.HashSet<>();
+            java.util.ArrayDeque<DagNode<C, ?>> pending = new java.util.ArrayDeque<>();
+            nodes.stream().filter(node -> !consumed.contains(node)).forEach(pending::add);
+            while (!pending.isEmpty()) {
+                DagNode<C, ?> node = pending.removeFirst();
+                if (mandatory.add(node)) node.getDepends().stream().filter(dep -> !node.isOptionalDepend(dep)).forEach(pending::add);
+            }
+            java.util.Set<String> optionalOnlyNames = nodes.stream().filter(node -> !mandatory.contains(node))
+                    .map(DagNode::getName).collect(java.util.stream.Collectors.toSet());
+            java.util.Set<String> optionalLookupNames = new java.util.HashSet<>(optionalOnlyNames);
+            nodes.forEach(node -> optionalLookupNames.addAll(node.getOptionalDependNames()));
+            this.optionalDepNames = java.util.Set.copyOf(optionalLookupNames);
 
             //Phase 1: 注册所有节点 future，并为有依赖的节点绑定触发链
             for (DagNode<C, ?> node : nodes) {
@@ -105,16 +152,38 @@ public class JobRunner<C extends DagFlowContext> {
                     collector.registerNode(node.getName(), node.getCommandType(), deps);
                 }
                 if (!node.getDepends().isEmpty()) {
-                    CompletableFuture<?>[] depFutures = node.getDepends().stream()
-                            .map(DagNode::getFuture)
+                    List<DagNode<C, ?>> requiredDeps = node.getDepends().stream()
+                            .filter(dep -> !node.isOptionalDepend(dep))
+                            .collect(Collectors.toList());
+                    // A required dependency failure propagates immediately (existing behavior).
+                    for (DagNode<C, ?> requiredDep : requiredDeps) {
+                        requiredDep.getFuture().whenComplete((value, failure) -> {
+                            if (failure != null) node.getFuture().completeExceptionally(failure);
+                        });
+                    }
+                    // Start only once ALL dependencies (required and optional) have terminated,
+                    // so failed optional dependencies still preserve ordering.
+                    CompletableFuture<?>[] settledDeps = node.getDepends().stream()
+                            .map(dep -> dep.getFuture().handle((value, failure) -> Boolean.TRUE))
                             .toArray(CompletableFuture[]::new);
-
-                    CompletableFuture.allOf(depFutures).whenComplete((v, e) -> {
-                        if (e != null) {
-                            node.getFuture().completeExceptionally(e);
-                        } else {
-                            node.startNode(context);
+                    CompletableFuture.allOf(settledDeps).whenComplete((v, e) -> {
+                        if (node.getFuture().isDone()) return;
+                        for (DagNode<C, ?> requiredDep : requiredDeps) {
+                            CompletableFuture<Object> depFuture = requiredDep.getFuture();
+                            if (depFuture.isCompletedExceptionally() || depFuture.isCancelled()) {
+                                Throwable cause = null;
+                                try {
+                                    depFuture.join();
+                                } catch (Throwable failure) {
+                                    cause = failure instanceof java.util.concurrent.CompletionException && failure.getCause() != null
+                                            ? failure.getCause() : failure;
+                                }
+                                node.getFuture().completeExceptionally(cause != null ? cause
+                                        : new IllegalStateException("Required dependency failed: " + requiredDep.getName()));
+                                return;
+                            }
                         }
+                        node.startNode(context);
                     });
                 }
             }
@@ -123,9 +192,15 @@ public class JobRunner<C extends DagFlowContext> {
             this.runningNodes = nodes;
             if (cancelled) cancel();
             context.setRunner(this);
-            CompletableFuture<Void> allFuture = CompletableFuture.allOf(this.futureMap.values().toArray(new CompletableFuture[]{}));
+            CompletableFuture<?>[] barrierFutures = nodes.stream()
+                    .map(node -> optionalOnlyNames.contains(node.getName())
+                            ? node.getFuture().handle((value, failure) -> (Object) null)
+                            : (CompletableFuture<?>) node.getFuture())
+                    .toArray(CompletableFuture[]::new);
+            CompletableFuture<Void> allFuture = CompletableFuture.allOf(barrierFutures);
             if (failFast) {
                 nodes.forEach(node -> node.getFuture().whenComplete((v, error) -> {
+                    if (error != null && optionalOnlyNames.contains(node.getName())) return;
                     // Preserve get()'s ExecutionException contract for cancelled nodes as well.
                     Throwable failure = error instanceof java.util.concurrent.CancellationException
                             ? new java.util.concurrent.CompletionException(error) : error;
@@ -134,9 +209,10 @@ public class JobRunner<C extends DagFlowContext> {
             }
             if (dagTimeout != null) {
                 allFuture.orTimeout(dagTimeout.toMillis(), TimeUnit.MILLISECONDS);
-                allFuture.whenComplete((v, e) -> {
+                // JVM-wide deadline threads must never run cancellation listeners.
+                allFuture.whenCompleteAsync((v, e) -> {
                     if (e instanceof java.util.concurrent.TimeoutException) nodes.forEach(DagNode::cancel);
-                });
+                }, DagFlowExecutor::runControl);
             }
 
             //Phase 2: 启动所有无依赖的根节点
@@ -182,8 +258,20 @@ public class JobRunner<C extends DagFlowContext> {
                 this.replayRecord = collector.build();
             }
             throw e;
+        } finally {
+            if (replaySink != null && replayRecord != null) {
+                try { replaySink.save(replayRecord); }
+                catch (Throwable failure) { log.warn("DagFlow replay sink failed", failure); }
+            }
         }
         return this;
+    }
+
+    public <R> R getResult(NodeRef<R> reference) { return reference.type().cast(getResult(reference.name())); }
+    public <R> R getResultNow(NodeRef<R> reference) { return reference.type().cast(getResultNow(reference.name())); }
+    public <R> Optional<R> tryGetResult(NodeRef<R> reference) {
+        try { return Optional.ofNullable(getResult(reference)); }
+        catch (RuntimeException failure) { return Optional.empty(); }
     }
 
     public <T> T getResult(String nodeName) {
@@ -241,11 +329,19 @@ public class JobRunner<C extends DagFlowContext> {
             Thread.currentThread().interrupt();
             throw new DagFlowRunException("node interrupted: " + nodeName, e);
         } catch (ExecutionException e) {
+            if (optionalDepNames.contains(nodeName)) {
+                return null;
+            }
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException) {
                 throw (RuntimeException) cause;
             }
             throw new DagFlowRunException("node run error: " + nodeName, cause);
+        } catch (java.util.concurrent.CancellationException e) {
+            if (optionalDepNames.contains(nodeName)) {
+                return null;
+            }
+            throw e;
         }
     }
 

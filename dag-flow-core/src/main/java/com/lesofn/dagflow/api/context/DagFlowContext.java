@@ -31,6 +31,8 @@ public abstract class DagFlowContext implements Serializable {
         return runner.getResultNow(clazz);
     }
 
+    public <R> R getResult(com.lesofn.dagflow.api.NodeRef<R> reference) { return runner.getResultNow(reference); }
+
     public <C extends DagFlowContext, T extends DagFlowCommand<C, R>, R> R getResult(String nodeName) {
         return runner.getResultNow(nodeName);
     }

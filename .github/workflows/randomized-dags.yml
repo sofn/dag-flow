@@ -1,0 +1,41 @@
+name: Randomized DAG lifecycle checks
+on:
+  schedule:
+    - cron: '20 2 * * *'
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: 'Number of seeded DAG runs'
+        default: '20000'
+        required: true
+      seed:
+        description: 'Reproducible random seed'
+        default: '20261231'
+        required: true
+permissions:
+  contents: read
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['21', '25']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Seeded randomized combinations
+        env:
+          DAGFLOW_STRESS_ITERATIONS: ${{ inputs.iterations || '20000' }}
+          DAGFLOW_STRESS_SEED: ${{ inputs.seed || github.run_number }}
+        run: ./gradlew :dag-flow-core:stressTest -PdagflowJavaVersion=${{ matrix.java }} -PdagflowStressIterations="$DAGFLOW_STRESS_ITERATIONS" -PdagflowStressSeed="$DAGFLOW_STRESS_SEED"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: randomized-java-${{ matrix.java }}
+          path: dag-flow-core/build/reports/tests/stressTest/

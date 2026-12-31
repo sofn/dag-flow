@@ -37,6 +37,9 @@ public class DagFlowExamplesApplication {
 
         ConcurrentBuilderExample.main(args);
         AiOrchestrationExample.main(args);
+        System.out.println();
+
+        RoadmapP0Example.main(args);
 
         System.out.println("\n========== dag-flow Examples Done ==========\n");
     }
