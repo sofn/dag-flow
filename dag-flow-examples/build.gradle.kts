@@ -3,6 +3,7 @@ plugins {
 }
 
 dependencies {
+    implementation(platform("com.fasterxml.jackson:jackson-bom:2.21.10"))
     implementation(project(":dag-flow-core"))
     implementation(project(":dag-flow-resilience4j"))
     implementation(project(":dag-flow-sentinel"))
