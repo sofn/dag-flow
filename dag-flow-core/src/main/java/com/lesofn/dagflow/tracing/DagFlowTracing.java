@@ -8,6 +8,7 @@ import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
+import lombok.extern.slf4j.Slf4j;
 
 /**
  * dag-flow OpenTelemetry 链路追踪工具类
@@ -19,6 +20,7 @@ import io.opentelemetry.context.Context;
  *
  * @author sofn
  */
+@Slf4j
 public final class DagFlowTracing {
 
     public static final String INSTRUMENTATION_NAME = "dag-flow";
@@ -128,8 +130,12 @@ public final class DagFlowTracing {
      */
     public static void endSpanOk(Span span) {
         if (span != null) {
-            span.setStatus(StatusCode.OK);
-            span.end();
+            try {
+                span.setStatus(StatusCode.OK);
+                span.end();
+            } catch (RuntimeException failure) {
+                log.warn("DagFlow span completion failed", failure);
+            }
         }
     }
 
@@ -138,9 +144,13 @@ public final class DagFlowTracing {
      */
     public static void endSpanError(Span span, Throwable error) {
         if (span != null) {
-            span.setStatus(StatusCode.ERROR, error.getMessage());
-            span.recordException(error);
-            span.end();
+            try {
+                span.setStatus(StatusCode.ERROR, error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
+                span.recordException(error);
+                span.end();
+            } catch (RuntimeException failure) {
+                log.warn("DagFlow span completion failed", failure);
+            }
         }
     }
 }

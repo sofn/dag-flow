@@ -208,9 +208,10 @@ public class JobRunner<C extends DagFlowContext> {
             }
             if (dagTimeout != null) {
                 allFuture.orTimeout(dagTimeout.toMillis(), TimeUnit.MILLISECONDS);
-                allFuture.whenComplete((v, e) -> {
+                // JVM-wide deadline threads must never run cancellation listeners.
+                allFuture.whenCompleteAsync((v, e) -> {
                     if (e instanceof java.util.concurrent.TimeoutException) nodes.forEach(DagNode::cancel);
-                });
+                }, Thread::startVirtualThread);
             }
 
             //Phase 2: 启动所有无依赖的根节点

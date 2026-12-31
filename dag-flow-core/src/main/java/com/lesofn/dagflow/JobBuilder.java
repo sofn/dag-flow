@@ -489,16 +489,13 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return this;
     }
 
-    /**
-     * Enable replay recording. After execution, call {@code runner.getReplayRecord()}
-     * to access timing data and render Gantt charts / timelines.
-     */
     /** Enable recording and automatically store completed runs, including failed and cancelled runs. */
     public JobBuilder<C> replaySink(DagFlowReplaySink sink) {
         this.replaySink = java.util.Objects.requireNonNull(sink, "sink");
         return enableReplay();
     }
 
+    /** Enable replay recording; inspect {@code runner.getReplayRecord()} after execution. */
     public JobBuilder<C> enableReplay() {
         this.replayEnabled = true;
         return this;
@@ -585,18 +582,20 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         runner.setListeners(this.listeners);
         runner.setReplaySink(this.replaySink);
         DagFlowExecutor executor = this.dagFlowExecutor;
-        if (executor != null) executor.checkNestedRun();
+        Duration effectiveDagTimeout = this.dagTimeout;
+        if (effectiveDagTimeout == null && this.timeoutMillis > 0) {
+            effectiveDagTimeout = Duration.ofMillis(this.timeoutMillis);
+        }
+        boolean inheritedDeadline = executor != null && executor.checkNestedRun(effectiveDagTimeout != null);
+        boolean deadlineBounded = effectiveDagTimeout != null || inheritedDeadline;
         // 创建运行时快照：每次 run 使用独立的 DagNode 实例，避免多线程复用 builder 时共享 future/started 状态
         Collection<DagNode<C, ?>> snapshot = nodeFactory.snapshotNodes();
         snapshot.forEach(node -> {
             node.init();
             node.setDagFlowExecutor(executor);
             node.setExecutorOverride(executorOverride);
+            node.setDagTimeoutBounded(deadlineBounded);
         });
-        Duration effectiveDagTimeout = this.dagTimeout;
-        if (effectiveDagTimeout == null && this.timeoutMillis > 0) {
-            effectiveDagTimeout = Duration.ofMillis(this.timeoutMillis);
-        }
         Runnable cancelOnClose = runner::cancel;
         activeRunners.add(runner);
         try {

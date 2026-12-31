@@ -32,6 +32,12 @@ final class NodeLifecycle {
     Throwable fallbackCause() { return outcome.get().fallbackCause(); }
     boolean isFallbackCompleted() { return outcome.get().degraded(); }
 
+    /** Completion has been claimed and its future is about to be published. */
+    boolean isSettling() {
+        Phase phase = outcome.get().phase();
+        return phase == Phase.COMPLETING || phase == Phase.SKIPPED;
+    }
+
     boolean begin() {
         Outcome current = outcome.get();
         return current.phase() == Phase.WAITING && outcome.compareAndSet(current,

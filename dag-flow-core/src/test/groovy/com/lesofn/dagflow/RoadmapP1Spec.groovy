@@ -127,25 +127,6 @@ class RoadmapP1Spec extends Specification {
         worker.shutdownNow()
     }
 
-    def 'supervised attempt releases worker while a second root supplies its input'() {
-        given:
-        def pool = Executors.newSingleThreadExecutor()
-        def shared = DagFlowExecutor.custom(new DagFlowExecutorConfig().calcExecutor(pool))
-        def release = new CountDownLatch(1)
-        def builder = new JobBuilder<Ctx>().executor(shared)
-                .node('waiting', { Ctx c -> release.await(); 'unblocked' } as Function).attemptTimeout(Duration.ofSeconds(3))
-                .node('release', { Ctx c -> release.countDown(); 1 } as Function)
-
-        expect:
-        builder.run(new Ctx()).getResult('waiting') == 'unblocked'
-
-        cleanup:
-        release.countDown()
-        builder.close()
-        shared.close()
-        pool.shutdownNow()
-    }
-
     def 'typed result registration rejects mismatched references and values'() {
         given:
         def number = NodeRef.of('number', Integer)
@@ -291,7 +272,62 @@ class RoadmapP1Spec extends Specification {
         (1..100).every { jittered.delay(50).toNanos() <= 20_000_000L }
     }
 
-    def 'nested runs on one shared platform executor fail promptly instead of hanging'() {
+    def 'nested runs can share an available platform pool when the #bounded run has a DAG deadline'() {
+        given:
+        def pool = Executors.newFixedThreadPool(4)
+        def shared = DagFlowExecutor.custom(new DagFlowExecutorConfig().calcExecutor(pool))
+        def inner = new JobBuilder<Ctx>().executor(shared).node('inner', { Ctx c -> 7 } as Function)
+        def outer = new JobBuilder<Ctx>().executor(shared).node('outer', { Ctx c -> inner.run(new Ctx()).getResult('inner') } as Function)
+        if (bounded == 'inner') inner.dagTimeout(Duration.ofSeconds(2))
+        else outer.dagTimeout(Duration.ofSeconds(2))
+
+        expect:
+        outer.run(new Ctx()).getResult('outer') == 7
+
+        cleanup:
+        inner.close()
+        outer.close()
+        shared.close()
+        pool.shutdownNow()
+
+        where:
+        bounded << ['inner', 'outer']
+    }
+
+    def 'a nested deadline bounds starvation when every shared worker is occupied by an outer node'() {
+        given:
+        def pool = Executors.newFixedThreadPool(2)
+        def shared = DagFlowExecutor.custom(new DagFlowExecutorConfig().calcExecutor(pool))
+        def entered = new CountDownLatch(2)
+        def inner = new JobBuilder<Ctx>().executor(shared).dagTimeout(Duration.ofMillis(150))
+                .node('inner', { Ctx c -> 1 } as Function)
+        def outer = new JobBuilder<Ctx>().executor(shared)
+        2.times { index ->
+            outer.node('outer' + index, { Ctx c -> entered.countDown(); entered.await(); inner.run(new Ctx()) } as Function)
+        }
+        def worker = Executors.newSingleThreadExecutor()
+        def running = worker.submit({ -> outer.run(new Ctx()) } as Callable)
+
+        when:
+        running.get(3, TimeUnit.SECONDS)
+
+        then:
+        def failure = thrown(ExecutionException)
+        failure.cause instanceof ExecutionException
+        Throwable root = failure
+        while (root.cause != null) root = root.cause
+        root instanceof TimeoutException
+
+        cleanup:
+        running.cancel(true)
+        inner.close()
+        outer.close()
+        shared.close(0, TimeUnit.SECONDS)
+        worker.shutdownNow()
+        pool.shutdownNow()
+    }
+
+    def 'nested runs without an inner or enclosing DAG deadline are rejected'() {
         given:
         def pool = Executors.newFixedThreadPool(2)
         def shared = DagFlowExecutor.custom(new DagFlowExecutorConfig().calcExecutor(pool))

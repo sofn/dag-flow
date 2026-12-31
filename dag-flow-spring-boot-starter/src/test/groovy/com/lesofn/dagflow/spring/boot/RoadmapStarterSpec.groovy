@@ -89,6 +89,19 @@ class RoadmapStarterSpec extends Specification {
         custom.close()
     }
 
+    def 'default factory builders can call nested services with an enclosing DAG deadline'() {
+        expect:
+        runner.run { context ->
+            def factory = context.getBean(DagFlowJobBuilderFactory)
+            def price = factory.newBuilder().node('price', { Ctx c -> 42 } as Function)
+            def product = factory.newBuilder().dagTimeout(java.time.Duration.ofSeconds(2))
+                    .node('detail', { Ctx c -> price.run(new Ctx()).getResult('price') } as Function)
+            assert product.run(new Ctx()).getResult('detail') == 42
+            price.close()
+            product.close()
+        }
+    }
+
     def 'closing Spring context cancels pending client stages and saves their replays'() {
         given:
         def worker = Executors.newSingleThreadExecutor()

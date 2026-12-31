@@ -79,7 +79,7 @@ class AttemptTimeoutSpec extends Specification {
         builder.close()
     }
 
-    def 'attempt ignoring interrupts cannot block retry on a fresh thread'() {
+    def 'a retry can use a spare configured worker while an old attempt ignores interruption'() {
         given:
         def attempts = new AtomicInteger()
         def releaseStuck = new AtomicBoolean(false)

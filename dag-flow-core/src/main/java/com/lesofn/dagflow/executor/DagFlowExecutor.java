@@ -19,24 +19,41 @@ import java.util.concurrent.*;
 @Slf4j
 public class DagFlowExecutor implements AutoCloseable {
 
-    private static final ThreadLocal<DagFlowExecutor> CURRENT = new ThreadLocal<>();
+    private record ExecutionScope(DagFlowExecutor executor, boolean deadlineBounded) {}
+    private static final ThreadLocal<ExecutionScope> CURRENT = new ThreadLocal<>();
 
-    /** Internal execution scope used to reject blocking nested runs on the same platform pools. */
+    /** Preserve the current executor and enclosing deadline while executing node work. */
     public Runnable contextualize(Runnable work) {
+        return contextualize(work, false);
+    }
+
+    public Runnable contextualize(Runnable work, boolean deadlineBounded) {
         return () -> {
-            DagFlowExecutor previous = CURRENT.get();
-            CURRENT.set(this);
+            ExecutionScope previous = CURRENT.get();
+            boolean inherited = previous != null && previous.executor() == this && previous.deadlineBounded();
+            CURRENT.set(new ExecutionScope(this, deadlineBounded || inherited));
             try { work.run(); }
             finally { if (previous == null) CURRENT.remove(); else CURRENT.set(previous); }
         };
     }
 
-    /** Fail promptly when a nested run would retain a worker needed by its own shared executor. */
+    /** Check a nested run with no deadline of its own. */
     public void checkNestedRun() {
-        if (CURRENT.get() == this && !Thread.currentThread().isVirtual()) {
-            throw new com.lesofn.dagflow.exception.DagFlowBuildException(
-                    "Nested DAG on the same platform executor: use a separate or virtual-thread executor and dagTimeout");
+        checkNestedRun(false);
+    }
+
+    /** Allow shared-platform nesting when either this run or its enclosing run has a DAG deadline. */
+    public boolean checkNestedRun(boolean deadlineBounded) {
+        ExecutionScope current = CURRENT.get();
+        boolean inherited = current != null && current.executor() == this && current.deadlineBounded();
+        if (current != null && current.executor() == this && !Thread.currentThread().isVirtual()) {
+            if (!deadlineBounded && !inherited) {
+                throw new com.lesofn.dagflow.exception.DagFlowBuildException(
+                        "Nested DAG on the same platform executor requires dagTimeout on the inner or outer run");
+            }
+            log.warn("Nested DAG shares a platform executor; its inner or enclosing DAG deadline bounds pool starvation");
         }
+        return inherited;
     }
 
     private ExecutorService asyncExecutor;
