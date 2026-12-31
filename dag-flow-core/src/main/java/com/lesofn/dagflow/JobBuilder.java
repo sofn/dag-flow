@@ -296,6 +296,25 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
     }
 
     /**
+     * Set per-attempt timeout for the current node. Each attempt (initial or retry) that exceeds
+     * this duration fails with {@link java.util.concurrent.TimeoutException}, its running thread is
+     * interrupted, and the configured retry/fallback policy is applied. Independent from the
+     * overall node {@link #timeout(Duration)} budget. Builder value overrides command's attemptTimeout().
+     *
+     * @param timeout per-attempt timeout, must be positive
+     */
+    public JobBuilder<C> attemptTimeout(Duration timeout) {
+        if (this.currentNode == null) {
+            throw new DagFlowBuildException("please add node");
+        }
+        if (timeout == null || timeout.isZero() || timeout.isNegative()) {
+            throw new IllegalArgumentException("attemptTimeout must be positive");
+        }
+        this.currentNode.setAttemptTimeout(timeout);
+        return this;
+    }
+
+    /**
      * Set retry policy for the current node.
      *
      * @param maxRetries maximum number of retries (must be > 0)

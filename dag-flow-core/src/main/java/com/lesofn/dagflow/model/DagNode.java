@@ -117,6 +117,11 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     private Duration timeout;
 
     /**
+     * Per-attempt timeout, set by builder or command attemptTimeout(). Independent of node timeout.
+     */
+    private Duration attemptTimeout;
+
+    /**
      * Maximum number of retries (0 = no retry).
      */
     private int maxRetries;
@@ -147,6 +152,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     private final Queue<NodeTask> tasks = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final Queue<java.util.concurrent.Future<?>> scheduledTasks = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final Queue<CompletableFuture<?>> children = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final Set<CompletableFuture<?>> pendingAttempts = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     private static final class NodeTask extends FutureTask<Void> {
         private volatile Thread runner;
@@ -190,6 +196,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
 
     private void stopTasks() {
         lifecycle.requestStop();
+        pendingAttempts.forEach(task -> task.cancel(true));
         scheduledTasks.forEach(task -> task.cancel(false));
         tasks.forEach(NodeTask::stop);
         children.forEach(child -> { if (!child.isDone()) child.cancel(true); });
@@ -510,6 +517,12 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         return null;
     }
 
+    private Duration resolveAttemptTimeout() {
+        if (this.attemptTimeout != null) return this.attemptTimeout;
+        if (this.instance != null) return this.instance.attemptTimeout();
+        return null;
+    }
+
     private ScheduledExecutorService getScheduler() {
         if (dagFlowExecutor != null) {
             return dagFlowExecutor.scheduler();
@@ -536,10 +549,14 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         return result.complete(value);
     }
 
-    @SuppressWarnings("unchecked")
     private <R> void attemptExecute(CompletableFuture<R> future, Supplier<R> supplier, Span span, C context,
                                      boolean allowFallback, int attempt, Throwable lastException) {
         if (future.isDone() || lifecycle.isStopping()) return;
+        Duration perAttemptTimeout = resolveAttemptTimeout();
+        if (perAttemptTimeout != null && !perAttemptTimeout.isZero() && !perAttemptTimeout.isNegative()) {
+            attemptExecuteSupervised(future, supplier, span, context, allowFallback, attempt, perAttemptTimeout);
+            return;
+        }
         try {
             if (attempt > 0) {
                 log.warn("DagFlow node [{}] retry {}/{}", name, attempt, maxRetries);
@@ -548,56 +565,134 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
             R result = supplier.get();
             if (!completeAttempt(future, result)) return;
         } catch (Throwable e) {
-            if (future.isDone() || lifecycle.isStopping()) return;
-            final Throwable failure = e;
-            if (!(failure instanceof Error) && !lifecycle.isStopping() && !future.isDone() && attempt < maxRetries && retryWhen.test(failure)) {
-                long delayMillis = retryDelay != null ? retryDelay.toMillis() : 0;
-                if (exponentialBackoff) {
-                    long factor = 1L << Math.min(attempt, 30);
-                    delayMillis = delayMillis > Long.MAX_VALUE / factor ? Long.MAX_VALUE : delayMillis * factor;
-                }
-                int retriesSoFar = retryCounter.incrementAndGet();
-                DagFlowTracing.recordRetry(span, attempt + 2L);
-                emitEvent(DagFlowEvent.Type.RETRY, attempt + 2, retriesSoFar, null, false, failure, 0L);
-                Context retryContext = Context.current();
-                Runnable next = wrapContext(() -> {
-                    try {
-                        dispatch(getExecutor(), retryContext.wrap(() -> attemptExecute(future, supplier, span, context, allowFallback, attempt + 1, failure)));
-                    } catch (Throwable rejected) {
-                        handleRejection(context, retryContext, rejected, future, allowFallback);
-                    }
-                });
-                java.util.concurrent.Future<?> retryTask = getScheduler().schedule(next, delayMillis, TimeUnit.MILLISECONDS);
-                scheduledTasks.add(retryTask);
-                if (lifecycle.isStopping() || getFuture().isDone()) retryTask.cancel(false);
-                return;
-            }
-
-            // A retry predicate may outlive the attempt: preserve timeout or cancellation ownership.
-            if (future.isDone() || lifecycle.isStopping()) return;
-
-            // All retries exhausted — try fallback
-            Throwable finalException = failure;
-            if (!(failure instanceof Error) && allowFallback && instance != null && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
-                if (!lifecycle.claimFailureFallback(false, failure)) return;
-                DagFlowTracing.recordFallback(span, failure);
-                emitEvent(DagFlowEvent.Type.FALLBACK, attemptCounter.get(), retryCounter.get(), null, true, failure, 0L);
-                try {
-                    R fallbackResult = ((DagFlowCommand<C, R>) instance).fallback(context, failure);
-                    lifecycle.markFallbackCompleted();
-                    future.complete(fallbackResult);
-                    log.info("DagFlow node [{}] fallback executed", name);
-                    return;
-                } catch (Throwable fe) {
-                    log.error("DagFlow node [{}] fallback failed", name, fe);
-                    finalException = fe;
-                }
-            }
-
-            // Failed
-            log.error("DagFlow run error", finalException);
-            future.completeExceptionally(finalException);
+            handleAttemptFailure(future, supplier, span, context, allowFallback, attempt, e);
         }
+    }
+
+    /**
+     * Run one attempt on a dedicated virtual thread guarded by a scheduler watchdog.
+     * If the attempt exceeds {@code perAttemptTimeout}, the watchdog completes the attempt future
+     * exceptionally and interrupts (cancels) only that attempt's task, allowing retries to proceed
+     * on fresh threads while node-level timeout and cancellation still apply via pendingAttempts.
+     */
+    private <R> void attemptExecuteSupervised(CompletableFuture<R> future, Supplier<R> supplier, Span span, C context,
+                                               boolean allowFallback, int attempt, Duration perAttemptTimeout) {
+        if (future.isDone() || lifecycle.isStopping()) return;
+        if (attempt > 0) {
+            log.warn("DagFlow node [{}] retry {}/{}", name, attempt, maxRetries);
+        }
+        CompletableFuture<R> attemptFuture = new CompletableFuture<>();
+        pendingAttempts.add(attemptFuture);
+        Context otelContext = Context.current();
+        Runnable body = wrapContext(otelContext.wrap(() -> {
+            attemptCounter.incrementAndGet();
+            try (Scope ignored = span != null ? span.makeCurrent() : null) {
+                attemptFuture.complete(supplier.get());
+            } catch (Throwable failure) {
+                attemptFuture.completeExceptionally(failure);
+            }
+        }));
+        NodeTask attemptTask = new NodeTask(body);
+        tasks.add(attemptTask);
+        try {
+            Thread.startVirtualThread(attemptTask);
+        } catch (Throwable startFailure) {
+            tasks.remove(attemptTask);
+            attemptFuture.completeExceptionally(startFailure);
+        }
+
+        TimeoutException attemptTimeoutFailure = new TimeoutException("Attempt " + (attempt + 1)
+                + " timed out for node: " + name);
+        java.util.concurrent.Future<?> watchdog;
+        try {
+            watchdog = getScheduler().schedule(() -> {
+                if (attemptFuture.completeExceptionally(attemptTimeoutFailure)) {
+                    attemptTask.stop();
+                }
+            }, perAttemptTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            scheduledTasks.add(watchdog);
+            if (lifecycle.isStopping() || future.isDone() || attemptFuture.isDone()) watchdog.cancel(false);
+        } catch (Throwable scheduleFailure) {
+            attemptFuture.completeExceptionally(scheduleFailure);
+            attemptTask.stop();
+            watchdog = null;
+        }
+
+        R value = null;
+        Throwable failure = null;
+        try {
+            value = attemptFuture.get();
+        } catch (InterruptedException e) {
+            failure = e;
+        } catch (java.util.concurrent.CancellationException e) {
+            failure = e;
+        } catch (java.util.concurrent.ExecutionException e) {
+            failure = e.getCause() != null ? e.getCause() : e;
+        } finally {
+            if (watchdog != null) watchdog.cancel(false);
+            pendingAttempts.remove(attemptFuture);
+        }
+        if (failure == null) {
+            completeAttempt(future, value);
+            return;
+        }
+        if (failure instanceof java.util.concurrent.CancellationException && lifecycle.isStopping()) {
+            return;
+        }
+        handleAttemptFailure(future, supplier, span, context, allowFallback, attempt, failure);
+    }
+
+    private <R> void handleAttemptFailure(CompletableFuture<R> future, Supplier<R> supplier, Span span, C context,
+                                          boolean allowFallback, int attempt, Throwable e) {
+        if (future.isDone() || lifecycle.isStopping()) return;
+        final Throwable failure = e;
+        if (!(failure instanceof Error) && !lifecycle.isStopping() && !future.isDone() && attempt < maxRetries && retryWhen.test(failure)) {
+            long delayMillis = retryDelay != null ? retryDelay.toMillis() : 0;
+            if (exponentialBackoff) {
+                long factor = 1L << Math.min(attempt, 30);
+                delayMillis = delayMillis > Long.MAX_VALUE / factor ? Long.MAX_VALUE : delayMillis * factor;
+            }
+            int retriesSoFar = retryCounter.incrementAndGet();
+            DagFlowTracing.recordRetry(span, attempt + 2L);
+            emitEvent(DagFlowEvent.Type.RETRY, attempt + 2, retriesSoFar, null, false, failure, 0L);
+            Context retryContext = Context.current();
+            Runnable next = wrapContext(() -> {
+                try {
+                    dispatch(getExecutor(), retryContext.wrap(() -> attemptExecute(future, supplier, span, context, allowFallback, attempt + 1, failure)));
+                } catch (Throwable rejected) {
+                    handleRejection(context, retryContext, rejected, future, allowFallback);
+                }
+            });
+            java.util.concurrent.Future<?> retryTask = getScheduler().schedule(next, delayMillis, TimeUnit.MILLISECONDS);
+            scheduledTasks.add(retryTask);
+            if (lifecycle.isStopping() || getFuture().isDone()) retryTask.cancel(false);
+            return;
+        }
+
+        // A retry predicate may outlive the attempt: preserve timeout or cancellation ownership.
+        if (future.isDone() || lifecycle.isStopping()) return;
+
+        // All retries exhausted — try fallback
+        Throwable finalException = failure;
+        if (!(failure instanceof Error) && allowFallback && instance != null && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
+            if (!lifecycle.claimFailureFallback(false, failure)) return;
+            DagFlowTracing.recordFallback(span, failure);
+            emitEvent(DagFlowEvent.Type.FALLBACK, attemptCounter.get(), retryCounter.get(), null, true, failure, 0L);
+            try {
+                R fallbackResult = ((DagFlowCommand<C, R>) instance).fallback(context, failure);
+                lifecycle.markFallbackCompleted();
+                future.complete(fallbackResult);
+                log.info("DagFlow node [{}] fallback executed", name);
+                return;
+            } catch (Throwable fe) {
+                log.error("DagFlow node [{}] fallback failed", name, fe);
+                finalException = fe;
+            }
+        }
+
+        // Failed
+        log.error("DagFlow run error", finalException);
+        future.completeExceptionally(finalException);
     }
 
     private static final class BatchPump {

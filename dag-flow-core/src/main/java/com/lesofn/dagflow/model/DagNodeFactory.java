@@ -299,6 +299,7 @@ public class DagNodeFactory<C extends DagFlowContext> {
             copy.setTimeoutMillis(original.getTimeoutMillis());
             copy.setMaxConcurrency(original.getMaxConcurrency());
             copy.setTimeout(original.getTimeout());
+            copy.setAttemptTimeout(original.getAttemptTimeout());
             copy.setMaxRetries(original.getMaxRetries());
             copy.setRetryDelay(original.getRetryDelay());
             copy.setRetryWhen(original.getRetryWhen());

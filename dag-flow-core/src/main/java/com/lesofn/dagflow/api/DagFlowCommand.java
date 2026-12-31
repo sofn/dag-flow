@@ -32,6 +32,17 @@ public interface DagFlowCommand<C extends DagFlowContext, R> extends DagFlowDepe
     }
 
     /**
+     * Per-attempt timeout. Limits one execution attempt independently from the overall
+     * node timeout ({@link #timeout()}), enabling "retry on hung call" semantics.
+     * Subclasses can override or configure via {@code JobBuilder.attemptTimeout(Duration)}.
+     *
+     * @return per-attempt timeout duration, or null for no per-attempt timeout
+     */
+    default Duration attemptTimeout() {
+        return null;
+    }
+
+    /**
      * Fallback method invoked when the command execution fails.
      * Returns null by default (no fallback). Subclasses can override
      * to provide a degraded/default result.
