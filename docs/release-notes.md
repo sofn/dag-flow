@@ -35,7 +35,9 @@ Start with a noncritical request path and configure `dagTimeout` to bound the wh
 
 ### PR #2 review fixes
 
-- Node, attempt and retry timers, and the JVM-wide DAG timer, trigger cancellation off their scheduler threads so slow listeners do not postpone unrelated deadlines. Slow terminal listeners still delay their own request.
+- Node, attempt and retry timers, and the JVM-wide DAG timer, dispatch triggers to a shared cached daemon platform pool, independent of virtual-thread carriers and scheduler threads. Slow terminal listeners still delay their own request and can temporarily increase control thread counts during simultaneous timeouts.
 - Tracing exceptions are logged and cannot suppress END events or successful results. Cancelling a node whose result is settling waits for its future and terminal replay publication.
 - `ALL` batch strategy stops remaining dispatch after the first final item failure and applies fallback once. Logical batch limits require cooperative client deadlines to bound physical calls across retries.
 - The Spring AI example uses Jackson BOM 2.21.10 consistently at compile time and runtime.
+- Successful blocking attempts with `attemptTimeout` finish on their original worker; client-stage callbacks and failed-attempt handling retain their virtual-thread dispatch. Virtual-thread fallbacks and failure processing can still be delayed by busy carriers.
+- Shared-platform nesting logs its starvation warning once per `DagFlowExecutor`, including concurrent requests.

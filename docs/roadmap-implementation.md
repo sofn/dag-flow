@@ -15,7 +15,7 @@ Based on the roadmap for `master` at `6e2508f`. This change implements the reque
 | P1 9: early validation and export | `validate`, immutable `DagGraph` from `describe`, and escaped Mermaid graphs including optional edges. |
 | P1 10: bounded/jittered retries | `RetryBackoff` supports capped exponential growth and bounded symmetric jitter. |
 | P1 11: typed results | `NodeRef<R>` for registration, dependencies and result lookup, with runtime validation of served result classes. |
-| P1 12: nested DAG safety | Shared-platform nested runs require an inner or enclosing DAG deadline and log a warning; documentation explains pool starvation, separate executors and virtual I/O. |
+| P1 12: nested DAG safety | Shared-platform nested runs require an inner or enclosing DAG deadline and log a warning once per executor; documentation explains pool starvation, separate executors and virtual I/O. |
 | Atomic node outcome | Lifecycle transitions use one immutable outcome in an `AtomicReference`, including completion/fallback/cancellation ownership and recording. |
 | Periodic randomized checks | Seeded generated structures and execution modes in `stressTest`, with a daily Java 21/25 workflow and manual seed/iteration inputs. |
 | Publication artifacts | Source JARs, POM license/URL/SCM/developer metadata, and configurable `dagflowVersion` for local RC builds. |
@@ -41,3 +41,18 @@ The Spring AI integration test validates local HTTP cancellation through the act
 ## PR #2 review follow-up
 
 Per-attempt work now stays on its configured executor. Node, attempt and retry schedulers only trigger work; the JVM-wide DAG timer dispatches cancellation asynchronously. Cancellation and listener delivery execute elsewhere, while slow terminal listeners can still delay their own request. Trace failures cannot prevent terminal publication, and cancellation waits for an already-claimed result to settle. Shared-platform nesting uses the recommended deadline-and-warning policy. The examples constrain Jackson through BOM 2.21.10. `ExecutionIsolationSpec` controls cross-request listener blocking, tracing failures, result publication and batch dispatch to exercise these paths without probabilistic race loops.
+
+### Thread dispatch after the second review
+
+| Work | Execution thread |
+| --- | --- |
+| Node, attempt and delayed retry timer | Scheduler submits the trigger to a shared cached daemon platform pool. |
+| DAG deadline cancellation | JVM-wide timer submits cancellation to the same platform control pool. |
+| Blocking command attempt | Configured node executor, including supervised attempts; a direct executor uses its submitting thread. |
+| Successful supervised blocking attempt | Original node worker publishes the result directly. |
+| Client-stage continuation or failed supervised attempt | Virtual thread, avoiding business callbacks on client event loops. |
+| Fallback function after node timeout, batch failure or submission rejection | Virtual thread, independent of node-pool capacity. |
+| Ordinary failure fallback without supervision | Current node worker. |
+| Listener | Thread draining the node's event queue, with captured caller context and serialized notifications. |
+
+The control pool has a JVM lifetime, uses daemon threads with inheritable thread locals disabled, and retires workers after 60 seconds idle. Blocking listeners during many simultaneous deadlines can temporarily increase its platform thread count. Virtual-thread fallback and failure processing can still wait for busy carriers; keep CPU work on bounded platform pools and avoid blocking inside `synchronized` on Java 21. The saturation regression cases cover node deadlines, DAG deadlines, delayed retries, successful supervised attempts and prompt interruption by the attempt watchdog while all virtual-thread carriers are busy.
