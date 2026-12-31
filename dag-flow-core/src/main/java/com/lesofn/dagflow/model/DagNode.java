@@ -14,7 +14,10 @@ import com.lesofn.dagflow.tracing.DagFlowTracing;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.Scope;
+import lombok.AccessLevel;
 import lombok.Data;
+import lombok.Getter;
+import lombok.Setter;
 import lombok.EqualsAndHashCode;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
@@ -24,7 +27,6 @@ import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -73,7 +75,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     /**
      * 异步结果
      */
-    private CompletableFuture<Object> future;
+    private volatile CompletableFuture<Object> future;
 
     /**
      * 执行器覆盖（如虚拟线程），优先级高于命令默认执行器
@@ -122,22 +124,13 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
      */
     private Predicate<C> condition;
 
-    /**
-     * Whether this node was skipped due to condition evaluation.
-     */
-    private boolean skipped;
-
-    private volatile NodeState state = NodeState.WAITING;
+    @Getter(AccessLevel.NONE)
+    @Setter(AccessLevel.NONE)
+    private NodeLifecycle lifecycle = new NodeLifecycle();
     private volatile Span activeSpan;
-    private volatile Throwable timeoutFailure;
-    private boolean recorded;
-    private boolean completing;
-    private volatile boolean started;
     private final Queue<NodeTask> tasks = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final Queue<java.util.concurrent.Future<?>> scheduledTasks = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final Queue<CompletableFuture<?>> children = new java.util.concurrent.ConcurrentLinkedQueue<>();
-    private final AtomicBoolean stopping = new AtomicBoolean();
-    private final AtomicBoolean fallbackStarted = new AtomicBoolean();
 
     private static final class NodeTask extends FutureTask<Void> {
         private volatile Thread runner;
@@ -165,21 +158,21 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     }
 
     private void dispatch(Executor executor, Runnable runnable) {
-        if (stopping.get() || getFuture().isDone()) return;
+        if (lifecycle.isStopping() || getFuture().isDone()) return;
         NodeTask task = new NodeTask(() -> {
-            if (!stopping.get() && !getFuture().isDone()) {
+            if (!lifecycle.isStopping() && !getFuture().isDone()) {
                 try { runnable.run(); }
                 catch (Throwable failure) { getFuture().completeExceptionally(failure); }
             }
         });
         tasks.add(task);
-        if (stopping.get() || getFuture().isDone()) task.cancel(true);
+        if (lifecycle.isStopping() || getFuture().isDone()) task.cancel(true);
         else if (executor == null) task.run();
         else executor.execute(task);
     }
 
     private void stopTasks() {
-        stopping.set(true);
+        lifecycle.requestStop();
         scheduledTasks.forEach(task -> task.cancel(false));
         tasks.forEach(NodeTask::stop);
         children.forEach(child -> { if (!child.isDone()) child.cancel(true); });
@@ -216,9 +209,12 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
      * 初始化，以便Builder可以复用
      */
     public void init() {
-        this.started = false;
+        this.lifecycle = new NodeLifecycle();
         this.future = null;
-        this.skipped = false;
+    }
+
+    public NodeState getState() {
+        return lifecycle.state();
     }
 
     /**
@@ -234,20 +230,17 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         return this.future;
     }
 
-    private synchronized void recordCompletion(Throwable error) {
-        if (recorded) return;
-        recorded = true;
+    private void recordCompletion(Throwable error) {
+        NodeState terminalState = lifecycle.markRecorded(error, getFuture().isCancelled());
+        if (terminalState == null) return;
         scheduledTasks.forEach(task -> task.cancel(false));
         Throwable cause = error;
         while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) cause = cause.getCause();
-        if (state != NodeState.SKIPPED && state != NodeState.TIMEOUT) {
-            state = future.isCancelled() || cause instanceof java.util.concurrent.CancellationException
-                    ? NodeState.CANCELLED : error == null ? NodeState.SUCCESS : NodeState.FAILED;
-        }
-        Throwable recordedError = timeoutFailure != null ? timeoutFailure : cause;
+        Throwable timeoutCause = lifecycle.timeoutFailure();
+        Throwable recordedError = timeoutCause != null ? timeoutCause : cause;
         if (recordedError == null) DagFlowTracing.endSpanOk(activeSpan);
         else DagFlowTracing.endSpanError(activeSpan, recordedError);
-        if (replayCollector != null) replayCollector.onNodeEnd(name, state, recordedError);
+        if (replayCollector != null) replayCollector.onNodeEnd(name, terminalState, recordedError);
         if (error != null) stopTasks();
     }
 
@@ -272,20 +265,15 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     }
 
     private CompletableFuture<Object> doStartNode(C context) {
-        if (getFuture().isDone()) {
+        if (getFuture().isDone() || !lifecycle.begin()) {
             return getFuture();
         }
-        if (started) {
-            return getFuture();
-        }
-        this.started = true;
 
         // Check condition (conditional execution)
         if (condition != null) {
             try {
                 if (!condition.test(context)) {
-                    this.skipped = true;
-                    this.state = NodeState.SKIPPED;
+                    lifecycle.markSkipped();
                     getFuture().complete(null);
                     return getFuture();
                 }
@@ -300,22 +288,14 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         Span nodeSpan = DagFlowTracing.startNodeSpan(parentCtx, name, getCommandType());
         Context nodeContext = parentCtx.with(nodeSpan);
         activeSpan = nodeSpan;
-        state = NodeState.RUNNING;
         Duration effectiveTimeout = resolveTimeout();
         if (effectiveTimeout != null) {
             java.util.concurrent.Future<?> timeoutTask = getScheduler().schedule(() -> {
                 TimeoutException failure = new TimeoutException("Node timed out: " + name);
-                synchronized (this) {
-                    if (completing || getFuture().isDone()) return;
-                    // A fallback already running for a failure is the result we want: let it finish.
-                    if (instance.hasFallback() && !fallbackStarted.compareAndSet(false, true)) return;
-                    stopping.set(true);
-                    timeoutFailure = failure;
-                    state = NodeState.TIMEOUT;
-                }
-                DagFlowTracing.endSpanError(nodeSpan, failure);
+                boolean hasFallback = instance != null && instance.hasFallback();
+                if (!lifecycle.claimTimeout(hasFallback, failure)) return;
                 stopTasks();
-                if (!instance.hasFallback()) {
+                if (!hasFallback) {
                     getFuture().completeExceptionally(failure);
                     return;
                 }
@@ -323,7 +303,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
 
             }, effectiveTimeout.toMillis(), TimeUnit.MILLISECONDS);
             scheduledTasks.add(timeoutTask);
-            if (getFuture().isDone()) timeoutTask.cancel(false);
+            if (getFuture().isDone() || lifecycle.isStopping()) timeoutTask.cancel(false);
         }
 
         Executor executor = getExecutor();
@@ -361,7 +341,11 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     private void startFallback(C context, Context nodeContext, Throwable cause) {
         NodeTask fallbackTask = new NodeTask(nodeContext.wrap(() -> {
             try {
-                if (!getFuture().isDone()) getFuture().complete(instance.fallback(context, cause));
+                if (!getFuture().isDone()) {
+                    Object fallbackValue = instance.fallback(context, cause);
+                    lifecycle.markFallbackCompleted();
+                    getFuture().complete(fallbackValue);
+                }
             } catch (Throwable fallbackFailure) {
                 getFuture().completeExceptionally(fallbackFailure);
             }
@@ -377,12 +361,12 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     /** Fail the whole batch, or degrade it when the command defines a fallback. */
     private void failBatch(C context, Context nodeContext, Throwable error) {
         // A timeout or cancellation already owns the outcome when stopping.
-        if (stopping.get() || getFuture().isDone()) return;
+        if (lifecycle.isStopping() || getFuture().isDone()) return;
         Throwable failure = error instanceof java.util.concurrent.CompletionException && error.getCause() != null
                 ? error.getCause() : error;
         if (failure instanceof Error || executorClosed() || !instance.hasFallback()) {
             getFuture().completeExceptionally(failure);
-        } else if (fallbackStarted.compareAndSet(false, true)) {
+        } else if (lifecycle.claimFailureFallback(false)) {
             startFallback(context, nodeContext, failure);
         }
     }
@@ -398,13 +382,12 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     private void handleRejection(C context, Context nodeContext, Throwable rejection,
                                  CompletableFuture<?> target, boolean allowFallback) {
         // While stopping, a timeout or cancellation already owns the outcome of this node.
-        if (target.isDone() || stopping.get()) return;
+        if (target.isDone() || lifecycle.isStopping()) return;
         // Rejection by a closed executor is misuse or shutdown, not overload: report it.
         if (allowFallback && !executorClosed() && instance != null
                 && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
-            if (!fallbackStarted.compareAndSet(false, true)) return;
+            if (!lifecycle.claimFailureFallback(true)) return;
             log.warn("DagFlow node [{}] rejected by its executor, running fallback", name, rejection);
-            stopping.set(true);
             startFallback(context, nodeContext, rejection);
             return;
         }
@@ -481,9 +464,10 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     }
 
     private <R> boolean completeAttempt(CompletableFuture<R> result, R value) {
-        synchronized (this) {
-            if (stopping.get()) return false;
-            if (result == getFuture()) completing = true;
+        if (result == getFuture()) {
+            if (!lifecycle.claimCompletion()) return false;
+        } else if (lifecycle.isStopping()) {
+            return false;
         }
         return result.complete(value);
     }
@@ -491,7 +475,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     @SuppressWarnings("unchecked")
     private <R> void attemptExecute(CompletableFuture<R> future, Supplier<R> supplier, Span span, C context,
                                      boolean allowFallback, int attempt, Throwable lastException) {
-        if (future.isDone() || stopping.get()) return;
+        if (future.isDone() || lifecycle.isStopping()) return;
         try {
             if (attempt > 0) {
                 log.warn("DagFlow node [{}] retry {}/{}", name, attempt, maxRetries);
@@ -499,9 +483,9 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
             R result = supplier.get();
             if (!completeAttempt(future, result)) return;
         } catch (Throwable e) {
-            if (future.isDone() || stopping.get()) return;
+            if (future.isDone() || lifecycle.isStopping()) return;
             final Throwable failure = e;
-            if (!(failure instanceof Error) && !stopping.get() && !future.isDone() && attempt < maxRetries && retryWhen.test(failure)) {
+            if (!(failure instanceof Error) && !lifecycle.isStopping() && !future.isDone() && attempt < maxRetries && retryWhen.test(failure)) {
                 long delayMillis = retryDelay != null ? retryDelay.toMillis() : 0;
                 if (exponentialBackoff) {
                     long factor = 1L << Math.min(attempt, 30);
@@ -517,19 +501,20 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
                 };
                 java.util.concurrent.Future<?> retryTask = getScheduler().schedule(next, delayMillis, TimeUnit.MILLISECONDS);
                 scheduledTasks.add(retryTask);
-                if (stopping.get() || getFuture().isDone()) retryTask.cancel(false);
+                if (lifecycle.isStopping() || getFuture().isDone()) retryTask.cancel(false);
                 return;
             }
 
             // A retry predicate may outlive the attempt: preserve timeout or cancellation ownership.
-            if (future.isDone() || stopping.get()) return;
+            if (future.isDone() || lifecycle.isStopping()) return;
 
             // All retries exhausted — try fallback
             Throwable finalException = failure;
             if (!(failure instanceof Error) && allowFallback && instance != null && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
-                if (!fallbackStarted.compareAndSet(false, true)) return;
+                if (!lifecycle.claimFailureFallback(false)) return;
                 try {
                     R fallbackResult = ((DagFlowCommand<C, R>) instance).fallback(context, failure);
+                    lifecycle.markFallbackCompleted();
                     future.complete(fallbackResult);
                     log.info("DagFlow node [{}] fallback executed", name);
                     return;
@@ -574,13 +559,13 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         }
         CompletableFuture.allOf(items.stream().map(Pair::getRight).toArray(CompletableFuture[]::new))
                 .whenComplete((value, error) -> {
-                    if (getFuture().isDone() || stopping.get()) return;
+                    if (getFuture().isDone() || lifecycle.isStopping()) return;
                     if (strategy.isAll() && error == null) finishBatch(items, nodeSpan);
                     else if (!strategy.isAll() && items.stream().filter(item -> !item.getRight().isCompletedExceptionally()).count() >= strategy.getRequiredCount()) finishBatch(items, nodeSpan);
                     else failBatch(context, nodeContext, error != null ? error : new IllegalStateException("Insufficient successful batch items"));
                 });
         for (Pair<P, CompletableFuture<R>> item : items) {
-            if (getFuture().isDone() || stopping.get()) break;
+            if (getFuture().isDone() || lifecycle.isStopping()) break;
             Span itemSpan = DagFlowTracing.startBatchItemSpan(nodeContext, name, item.getLeft());
             item.getRight().whenComplete((value, error) -> {
                 if (error == null) DagFlowTracing.endSpanOk(itemSpan);
