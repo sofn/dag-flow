@@ -39,6 +39,11 @@
 - **序列化** — `DagFlowContext`、`DagFlowReplay`、`NodeReplayRecord` 实现 `Serializable`
 - **线程安全的 Builder** — `JobBuilder.run()` 每次执行创建独立的节点快照，同一 Builder 可并发复用
 - **错误传播** — 节点异常以 `ExecutionException` 传播，下游节点自动取消
+- **上下文传递** — `contextPropagator(...)` 将 SLF4J MDC（`ContextPropagator.mdc()`）与自定义 `ThreadLocal` 传递到节点、重试、批量与降级线程
+- **生命周期监听与可观测** — `listener(...)` 接收 `START`/`RETRY`/`FALLBACK`/`END` 事件供指标与日志使用；回放与 OpenTelemetry Span 记录重试次数与降级标记
+- **批量限流与部分结果** — `maxConcurrency(n)` 限制同时执行的批量子项数；`BatchStrategy.PARTIAL` 在部分子项失败时返回成功项
+- **单次尝试超时** — `attemptTimeout(Duration)` 单独限制每次尝试，卡住即中断重试而不耗尽整个节点超时预算
+- **可选依赖** — `dependOptional(...)` 允许非关键上游失败后下游照常执行，失败的可选上游结果读取为 `null`
 
 ## 模块结构
 
@@ -283,7 +288,8 @@ Map<Long, String> results = runner.getResult(BatchFetch.class);
 |---|---|
 | `BatchStrategy.ALL` | 等待所有子任务完成（默认） |
 | `BatchStrategy.ANY` | **1** 个子任务完成即返回，取消其余 |
-| `BatchStrategy.atLeast(n)` | **n** 个子任务完成即返回，取消其余 |
+| `BatchStrategy.atLeast(n)` | **n** 个子任务成功即返回，取消其余 |
+| `BatchStrategy.PARTIAL` | 等待全部子项结束，返回所有**成功**子项组成的 Map（忽略失败子项）。非空批次 0 个成功则节点失败（或执行 fallback）；空批次返回空 Map |
 
 ```java
 public class FastBatchFetch implements BatchCommand<MyContext, Long, String> {
@@ -304,6 +310,16 @@ public class FastBatchFetch implements BatchCommand<MyContext, Long, String> {
     }
 }
 ```
+
+#### 批量并发上限（maxConcurrency）
+
+在虚拟线程或无界线程池下，默认会一次性提交全部批量子项。通过 `.maxConcurrency(n)` 限制同时执行（in-flight）的子项数：
+
+```java
+builder.node("recall", recallBatch).maxConcurrency(20);   // 最多 20 个子项同时执行
+```
+
+当 `ANY`/`atLeast(n)` 已达标、节点超时或节点被取消后，尚未开始的子项不再派发。
 
 #### 批量执行线程池
 
@@ -623,6 +639,76 @@ public class CustomBatch implements BatchCommand<MyContext, Long, String> {
 builder.node("custom", myFunction, myExecutor);
 ```
 
+
+## 单次尝试超时（attemptTimeout）
+
+`timeout(Duration)` 限制整个节点（含所有重试）的总耗时；`attemptTimeout(Duration)` 单独限制**每一次尝试**：
+
+```java
+try (JobBuilder<MyContext> builder = new JobBuilder<MyContext>()) {
+    builder.node("llm", llmCall)
+           .attemptTimeout(Duration.ofSeconds(3))   // 单次尝试最多 3 秒
+           .retry(2, Duration.ofMillis(200))         // 超时或其他可重试异常后最多重试 2 次
+           .run(context);
+}
+```
+
+- 也可在命令上重写 `default Duration attemptTimeout()`；Builder 的 `.attemptTimeout(...)` 优先。
+- 单次尝试超时后抛出 `java.util.concurrent.TimeoutException`，中断该次尝试线程，并按正常重试 / `retryWhen` / fallback 规则处理，不影响其他尝试。
+- 配置了 `attemptTimeout` 的尝试在独立虚拟线程上执行，因此即使业务代码忽略中断，也不会阻塞节点工作线程或耗尽线程池；中断本身对业务仍是协作式的。
+- 节点 `timeout(...)` 和 `dagTimeout(...)` 仍限制总预算；取消与节点超时也会立即解除对进行中尝试的等待。
+
+## 可选依赖（dependOptional）
+
+对于“推荐挂了，主流程照常”的非关键上游：
+
+```java
+builder.node("profile", profileFetch)
+       .node("rank", rankCompute).depend("mainInput").dependOptional("profile")
+       .run(context);
+```
+
+支持 `dependOptional(String...)` 与 `dependOptional(Class...)`：
+
+- **保持先后顺序**：`rank` 等待所有必需与可选依赖全部**结束**（成功、失败、超时或取消）后才执行。
+- 若 `profile` 失败、超时或被取消（且自身 fallback 未成功），`rank` 仍然执行，`context.getResult("profile")` 返回 `null`（`runner.getResult("profile")` 同样返回 `null`）。若 `profile` 成功或经自身 fallback 降级成功，则传递对应结果。
+- 必需依赖行为不变：必需上游失败则下游不执行、DAG 失败。
+- 可选子图（包括它的必需上游）失败时，不会导致 DAG 整体失败或在 `failFast(true)` 下取消无关节点。输出节点及其必需上游仍必须成功。同一条边同时声明为必需和可选时，必需声明优先，与声明顺序无关。
+- 可选依赖同样参与环路检测。
+
+## 上下文传递（MDC 与 ThreadLocal）
+
+默认情况下节点、重试或 fallback 线程读取不到调用方的 `ThreadLocal` 和 MDC。在 Builder 上配置 `ContextPropagator`：
+
+```java
+import com.lesofn.dagflow.context.ContextPropagator;
+
+builder.contextPropagator(ContextPropagator.mdc());          // 内置 SLF4J MDC
+
+ContextPropagator combined = ContextPropagator.combine(      // 组合 MDC 与业务 ThreadLocal
+        ContextPropagator.mdc(),
+        ContextPropagator.of(TenantContextHolder.TENANT));
+```
+
+- 内置实现：`MdcContextPropagator`、`ThreadLocalContextPropagator`（可用 `new ThreadLocalContextPropagator<>(holder, copier)` 深拷贝可变值）、`ContextPropagator.combine(...)`；也可自行实现 `ContextPropagator` 接入其他上下文框架。
+- **每次运行在调用 `run(context)` 的线程上捕获一次快照**，因此由上游工作线程触发启动的下游节点也能拿到原始请求的 traceId。`ThreadLocal` 的 `copier` 会复制捕获值，并在每个任务安装时再复制一次；自定义传播器应在 `wrap` 内隔离可变值。
+- 覆盖条件判断、每次尝试、重试、批量子项、超时回调与 fallback；工作线程执行完单元任务后会在 `finally` 中恢复原有上下文，不会污染线程池后续任务。运行期使用 MDC 时需确保类路径上有支持 MDC 的 SLF4J 绑定（如 Logback 或 Log4j2 绑定）。
+
+## 节点监听器与降级/重试可观测
+
+通过 `builder.listener(...)` 可注册多个 `DagFlowListener`，接口方法为 `onEvent(DagFlowEvent event)`，共四类事件：
+
+| 事件 | 触发时机 | 关键字段 |
+|---|---|---|
+| `START` | 节点开始执行（一次；跳过节点的节点不发 START） | `attempt=1`、`nodeName`、`nodeType`、`threadName` |
+| `RETRY` | 尝试失败并安排重试 | `attempt`（即将执行的 1-based 次数）、`retryCount`、`error` |
+| `FALLBACK` | 已认领 fallback（重试耗尽、超时、批量失败或线程池拒绝） | `error`（原因，超时为 `TimeoutException`）、`attempt`（已执行尝试数） |
+| `END` | 节点到达终态（`run()` 返回前保证已发布） | `state`（`NodeState`）、`degraded`、`attempt`、`retryCount`、`durationMs`、`error` |
+
+- 监听器抛出的异常会被捕获记录，不影响 DAG 和其他监听器。指标统计、日志与告警都可直接基于这一个接口实现。
+- **回放**：`NodeReplayRecord` 新增 `getAttemptCount()`、`getRetryCount()`、`isDegraded()`。fallback 成功的节点 `degraded=true` 且甘特图标记 `DEGRADED`；节点超时后 fallback 成功仍保留 `state = TIMEOUT` 且 `degraded = true`。
+- **OpenTelemetry**：节点 Span 增加 `dagflow.attempt.count`、`dagflow.retry.count`、`dagflow.degraded` 属性以及 `dagflow.retry`、`dagflow.fallback` 事件（fallback 原因同时记录 exception 事件），使降级流量可以被监控检索出来。
+
 ## 项目结构
 
 ```
@@ -726,7 +812,7 @@ DAG 超时从根节点提交前计时，超时和取消阻止下游节点及重�
 
 `retry(count, delay, predicate, true)` 支持按异常类型筛选及指数退避；Error 不重试且不进入 fallback。多个条件以 AND 合并；同类节点按首次注册顺序查询，多个实例请用名称区分。
 
-DynamicDag 复用 JobBuilder 的执行、超时、重试、错误处理和回放配置。执行失败后可从 `context.getReplayRecord()` 取得记录。starter 开启回放页面并不会自动保存：注入 DagFlowReplayStore，在启用 enableReplay 的执行外层 finally 中调用 `store.put(context.getReplayRecord())`。回放接口须配置应用鉴权和网络访问控制，默认追踪不写入批参数。
+DynamicDag 复用 JobBuilder 的执行、超时、重试、错误处理和回放配置。执行失败后可从 `context.getReplayRecord()` 取得记录。通过 starter 的 `DagFlowJobBuilderFactory` 创建的 Builder，在 `dagflow.replay-enabled=true` 时自动记录并保存回放。直接创建的 Builder 可调用 `replaySink(store::put)`，或手动保存 `enableReplay()` 的记录。回放接口须配置应用鉴权和网络访问控制，默认追踪不写入批参数。
 
 发布命令：`./gradlew publish -PdagflowRepositoryUrl=https://your-repository.example/snapshots`，凭据使用 DAGFLOW_REPOSITORY_USERNAME / DAGFLOW_REPOSITORY_PASSWORD 环境变量；本地集成可用 publishToMavenLocal。本项目未声明 Maven Central 已发布版本。CI 在 Java 21 和 25 执行构建、测试、基准及示例。
 
@@ -890,3 +976,65 @@ try (JobBuilder<OrderContext> builder = new JobBuilder<OrderContext>()) {
 同一 JVM 存在多个 Spring 上下文时，在注册 Bean 依赖之前为构建器调用 `springContext(applicationContext)`；遗留静态 SpringContextHolder 默认解析最近注入的上下文。
 
 更新依赖时，使用全新的 GRADLE_USER_HOME 生成校验元数据，覆盖父 POM 和 Gradle module 文件。随后启用严格校验运行构建，并由 CI 验证新缓存的依赖图。
+
+## 异步客户端与类型安全引用
+
+客户端返回 `CompletionStage<R>` 时，使用 `CompletionStageCommand<C,R>` 或 `stageNode`。框架等待 stage 的实际结果后启动下游，等待期间释放节点线程池工作线程。
+
+```java
+NodeRef<String> profile = NodeRef.of("profile", String.class);
+builder.stageNode(profile, ctx -> client.fetchProfile(ctx))
+       .node("use", (Function<MyContext, String>) ctx -> ctx.getResult(profile))
+       .depend(profile);
+String result = builder.run(context).getResult(profile);
+```
+
+`NodeRef` 在注册、依赖与结果读取之间携带名称和结果类型。类型不同的引用在声明依赖时被拒绝；实际结果会检查类型。标量使用包装类，集合元素仍受 Java 泛型擦除限制。stage 支持重试、单次/节点超时及降级。取消优先作用于实现 `Future` 的原始 stage，否则作用于 `toCompletableFuture()`；是否传到网络请求由客户端适配器决定。`runAsync` 应及时返回 stage，客户端自身也须配置期限。
+
+## 提前校验、导图与嵌套保护
+
+`builder.validate()` 在不执行命令、不启动线程的情况下检查环、缺失依赖、超时配置及批量配置。`describe()` 返回不可变结构，`toMermaid()` 输出图：实线表示必需依赖、虚线表示可选依赖，自动生成 ID 并转义节点名称。
+
+外层节点占用平台线程时，嵌套执行同一个共享执行器的 DAG 会直接失败，避免饥饿挂起。内层使用独立执行器或虚拟线程，并配置 `dagTimeout`；命令直接使用的外部线程池由应用自行处理嵌套和关闭。
+
+## 退避上限与抖动
+
+```java
+builder.node("remote", remoteCall)
+       .retry(3, RetryBackoff.exponential(Duration.ofMillis(100), Duration.ofSeconds(2), 0.3));
+```
+
+延迟指数增长到上限，添加对称随机抖动（上例 ±30%）后再次限制上限。第三个参数可传重试异常谓词。原有固定延迟与布尔指数退避重载继续可用。
+
+## 自动回放与 Spring 托管资源
+
+普通 Java 可调用 `replaySink(sink)` 自动开启回放，成功、失败、取消以及 IGNORE 后都在 `run` 返回或抛出前保存一次；保存异常仅记录日志，不影响 DAG 结果。
+
+Spring 中注入 `DagFlowJobBuilderFactory`，用 `factory.<MyContext>newBuilder()` 创建 Builder，自动接入监听器 bean、上下文传播器、共享执行器与回放保存。关闭某个 Builder 只取消自身执行，关闭 Spring 上下文会关闭共享执行器并取消未完成请求。
+
+```yaml
+dagflow:
+  replay-enabled: true
+  replay-auto-save: true
+  context-propagation-enabled: true
+  executor:
+    virtual-threads: false
+    async-threads: 16
+    calc-threads: 4
+    sync-threads: 2
+    queue-capacity: 100
+```
+
+自定义 `DagFlowExecutor` bean 优先。`queue-capacity=0` 表示无界队列；虚拟线程模式下 async/calc 使用虚拟线程，平台池大小和队列配置不生效。`replay-auto-save=false` 仍记录工厂创建的执行，但不保存。直接 `new JobBuilder` 仍使用自身配置。
+
+## Spring AI 实际客户端示例
+
+`SpringAiOrchestrationExample` 使用 Spring AI 2.0.4 流式模型，实现双路召回、合并、单次超时和主备切换。设置 `DAGFLOW_AI_BASE_URL`（含 `/v1`）、`DAGFLOW_AI_API_KEY`、`DAGFLOW_AI_PRIMARY_MODEL`、`DAGFLOW_AI_BACKUP_MODEL` 后运行 `./gradlew :dag-flow-examples:runSpringAi`；它通过独立任务运行。
+
+测试使用真实 Spring AI HTTP 流式客户端连接本地服务器，确认主模型订阅在超时后被取消，备用模型返回答案。真实供应商取消、计费和 token 统计仍需部署验证，应用可通过 Spring AI 观测与 DAG 监听器记录。
+
+## 可复现随机测试与发布产物
+
+`./gradlew :dag-flow-core:stressTest -PdagflowStressIterations=2000 -PdagflowStressSeed=20261231` 生成依赖结构及超时、重试、降级、批量、取消和多种执行器组合，检查终态回放、一次 END、至多一次 fallback、事件顺序与调用线程上下文。每日任务覆盖 Java 21/25，失败信息携带 seed 和执行序号。
+
+产物包含源码 JAR、许可证、项目地址和 SCM POM 信息。用 `-PdagflowVersion=1.0.0-RC1` 构建候选版本，默认仍为 `1.0-SNAPSHOT`。能力映射与部署验证边界见 [roadmap 实施说明](docs/roadmap-implementation.md)。

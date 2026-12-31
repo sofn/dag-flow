@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Roadmap capabilities and node lifecycle state machine
+
+- Consolidated `DagNode` lifecycle decisions into one immutable outcome published through an `AtomicReference`, including cancellation, fallback completion and terminal recording.
+- Context propagation: `JobBuilder.contextPropagator(...)` with `ContextPropagator.mdc()` / `MdcContextPropagator`, `ThreadLocalContextPropagator` and `ContextPropagator.combine(...)`. `slf4j-api` is now an `api` dependency of `dag-flow-core` so applications can use MDC directly. MDC at runtime still requires an MDC-capable SLF4J binding.
+- Observability: `JobBuilder.listener(...)` registers `DagFlowListener` for `START`, `RETRY`, `FALLBACK` and `END` events. `DagFlowReplayCollector` is built on the same listener interface; `NodeReplayRecord` adds `getAttemptCount()`, `getRetryCount()` and `isDegraded()`. OpenTelemetry node spans add `dagflow.attempt.count`, `dagflow.retry.count`, `dagflow.degraded` attributes and `dagflow.retry` / `dagflow.fallback` events. Note: `recordCompletion` now ends the node span once after terminal/fallback completion instead of ending it early when timeout fires.
+- Batch: `JobBuilder.maxConcurrency(int)` bounds concurrent batch items; `BatchStrategy.PARTIAL` returns successful items after all items finish (failing or falling back when a non-empty batch has zero successes).
+- Per-attempt timeout: `JobBuilder.attemptTimeout(Duration)` and `DagFlowCommand.attemptTimeout()` bound each attempt; attempts with an attempt timeout run on supervised virtual threads and fail with `TimeoutException` on timeout before retry/fallback handling. Node timeout and cancellation also cancel in-flight attempt waits.
+- Optional dependencies: `JobBuilder.dependOptional(String...)` and `dependOptional(Class...)`. Failed/timed-out/cancelled optional dependency results resolve to `null`; optional-only failures are tolerated by the DAG barrier and `failFast(true)`. Optional edges still participate in cycle detection. `getResult` now returns `null` for failed optional dependencies.
+
+- Nonblocking `CompletionStageCommand` / `stageNode` flatten client stages and release node-pool workers. Supervised per-attempt timeouts also release workers while calls run.
+- `NodeRef<R>` connects typed registration, dependencies and result lookup; `validate`, `describe` and `toMermaid` expose verified graph structure.
+- `RetryBackoff` adds bounded exponential delay and jitter. Nested blocking DAG runs on the same platform executor fail promptly.
+- `replaySink` persists completed runs; Spring `DagFlowJobBuilderFactory` attaches shared managed executors, context, listeners and automatic replay saving.
+- Seeded randomized DAG tests run as a separate task and daily Java 21/25 workflow.
+- Published libraries include source JARs and license/project/SCM POM metadata. `dagflowVersion` allows building an RC without changing the default snapshot version.
+- Added an opt-in Spring AI streaming example with a local HTTP cancellation/backup integration test.
+
 This update hardens DAG execution, cancellation, timeout fallback and shutdown, and makes extension dependencies available to applications at compile time.
 
 ### Integration changes
