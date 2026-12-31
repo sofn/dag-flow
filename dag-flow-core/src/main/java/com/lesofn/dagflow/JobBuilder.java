@@ -9,6 +9,7 @@ import com.lesofn.dagflow.error.DagFlowErrorHandler;
 import com.lesofn.dagflow.exception.DagFlowBuildException;
 import com.lesofn.dagflow.executor.DagFlowDefaultExecutor;
 import com.lesofn.dagflow.executor.DagFlowExecutor;
+import com.lesofn.dagflow.listener.DagFlowListener;
 import com.lesofn.dagflow.model.DagNode;
 import com.lesofn.dagflow.model.DagNodeFactory;
 
@@ -72,6 +73,9 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
 
     /** Propagates caller thread context (e.g. MDC) into node execution threads. */
     protected ContextPropagator contextPropagator;
+
+    /** Listeners notified of node start, retry, fallback and end events. */
+    private final java.util.List<DagFlowListener> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     // ======================== Class-based node registration ========================
 
@@ -385,6 +389,23 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * Use {@link com.lesofn.dagflow.context.ContextPropagator#mdc()} for MDC or compose
      * multiple propagators with {@link com.lesofn.dagflow.context.ContextPropagator#combine}.
      */
+    /**
+     * Register a listener observing node start, retry, fallback and end events.
+     * May be called multiple times to attach several listeners (e.g. metrics and logging).
+     */
+    public JobBuilder<C> listener(DagFlowListener listener) {
+        this.listeners.add(java.util.Objects.requireNonNull(listener, "listener"));
+        return this;
+    }
+
+    /** Register several listeners at once. */
+    public JobBuilder<C> listeners(Collection<? extends DagFlowListener> listeners) {
+        for (DagFlowListener listener : listeners) {
+            listener(listener);
+        }
+        return this;
+    }
+
     public JobBuilder<C> contextPropagator(ContextPropagator contextPropagator) {
         this.contextPropagator = java.util.Objects.requireNonNull(contextPropagator, "contextPropagator");
         return this;
@@ -400,6 +421,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         runner.setErrorHandler(this.errorHandler);
         runner.setFailFast(this.failFast);
         runner.setContextPropagator(this.contextPropagator);
+        runner.setListeners(this.listeners);
         DagFlowExecutor executor = this.dagFlowExecutor;
         // 创建运行时快照：每次 run 使用独立的 DagNode 实例，避免多线程复用 builder 时共享 future/started 状态
         Collection<DagNode<C, ?>> snapshot = nodeFactory.snapshotNodes();

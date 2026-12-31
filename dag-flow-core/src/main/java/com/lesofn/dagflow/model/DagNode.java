@@ -10,7 +10,8 @@ import com.lesofn.dagflow.api.context.DagFlowContext;
 import com.lesofn.dagflow.context.ContextPropagator;
 import com.lesofn.dagflow.executor.DagFlowDefaultExecutor;
 import com.lesofn.dagflow.executor.DagFlowExecutor;
-import com.lesofn.dagflow.replay.DagFlowReplayCollector;
+import com.lesofn.dagflow.listener.DagFlowEvent;
+import com.lesofn.dagflow.listener.DagFlowListener;
 import com.lesofn.dagflow.tracing.DagFlowTracing;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.context.Context;
@@ -99,9 +100,13 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     private Context parentTraceContext;
 
     /**
-     * Replay collector, set by JobRunner when replay is enabled
+     * Listeners observing this node run (includes DagFlowReplayCollector when replay is enabled).
      */
-    private DagFlowReplayCollector replayCollector;
+    @lombok.ToString.Exclude
+    private volatile List<DagFlowListener> listeners = List.of();
+    private final AtomicInteger attemptCounter = new AtomicInteger();
+    private final AtomicInteger retryCounter = new AtomicInteger();
+    private volatile long nodeStartNanos;
 
     /**
      * Node-level timeout, set by builder. Takes priority over command's timeout().
@@ -229,6 +234,25 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     /**
      * Configure propagation of caller thread context (MDC / ThreadLocal) into this node's execution.
      */
+    public void setListeners(List<DagFlowListener> listeners) {
+        this.listeners = listeners == null ? List.of() : List.copyOf(listeners);
+    }
+
+    private void emitEvent(DagFlowEvent.Type type, int attempt, int retryCount, NodeState state,
+                           boolean degraded, Throwable error, long durationMs) {
+        List<DagFlowListener> current = listeners;
+        if (current.isEmpty()) return;
+        DagFlowEvent event = new DagFlowEvent(type, name, getCommandType(), attempt, retryCount, maxRetries,
+                state, degraded, error, durationMs);
+        for (DagFlowListener listener : current) {
+            try {
+                listener.onEvent(event);
+            } catch (Throwable failure) {
+                log.warn("DagFlow listener {} threw on {} event for node [{}]", listener.getClass().getName(), type, name, failure);
+            }
+        }
+    }
+
     public void setContextPropagation(ContextPropagator contextPropagator, Object contextSnapshot) {
         this.contextPropagator = contextPropagator;
         this.contextSnapshot = contextSnapshot;
@@ -259,16 +283,23 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     }
 
     private void recordCompletion(Throwable error) {
-        NodeState terminalState = lifecycle.markRecorded(error, getFuture().isCancelled());
-        if (terminalState == null) return;
-        scheduledTasks.forEach(task -> task.cancel(false));
-        Throwable cause = error;
-        while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) cause = cause.getCause();
-        Throwable timeoutCause = lifecycle.timeoutFailure();
-        Throwable recordedError = timeoutCause != null ? timeoutCause : cause;
-        if (recordedError == null) DagFlowTracing.endSpanOk(activeSpan);
-        else DagFlowTracing.endSpanError(activeSpan, recordedError);
-        if (replayCollector != null) replayCollector.onNodeEnd(name, terminalState, recordedError);
+        // Hold the lifecycle monitor across marking AND publishing so finishRecording() and
+        // concurrent completions cannot observe recorded=true before replay/listeners/span are updated.
+        synchronized (lifecycle) {
+            NodeState terminalState = lifecycle.markRecorded(error, getFuture().isCancelled());
+            if (terminalState == null) return;
+            scheduledTasks.forEach(task -> task.cancel(false));
+            Throwable cause = error;
+            while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) cause = cause.getCause();
+            Throwable timeoutCause = lifecycle.timeoutFailure();
+            Throwable recordedError = timeoutCause != null ? timeoutCause : cause;
+            boolean degraded = lifecycle.isFallbackCompleted();
+            DagFlowTracing.markSummary(activeSpan, attemptCounter.get(), retryCounter.get(), degraded);
+            if (recordedError == null) DagFlowTracing.endSpanOk(activeSpan);
+            else DagFlowTracing.endSpanError(activeSpan, recordedError);
+            long durationMs = nodeStartNanos > 0 ? Math.max(0, (System.nanoTime() - nodeStartNanos) / 1_000_000) : 0L;
+            emitEvent(DagFlowEvent.Type.END, attemptCounter.get(), retryCounter.get(), terminalState, degraded, recordedError, durationMs);
+        }
         if (error != null) stopTasks();
     }
 
@@ -296,6 +327,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         if (getFuture().isDone() || !lifecycle.begin()) {
             return getFuture();
         }
+        nodeStartNanos = System.nanoTime();
 
         // Check condition (conditional execution)
         if (condition != null) {
@@ -368,6 +400,8 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
 
     /** Run an already-authorized fallback once, off the (possibly saturated) node executor. */
     private void startFallback(C context, Context nodeContext, Throwable cause) {
+        DagFlowTracing.recordFallback(activeSpan, cause);
+        emitEvent(DagFlowEvent.Type.FALLBACK, attemptCounter.get(), retryCounter.get(), null, true, cause, 0L);
         NodeTask fallbackTask = new NodeTask(wrapContext(nodeContext.wrap(() -> {
             try {
                 if (!getFuture().isDone()) {
@@ -395,7 +429,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
                 ? error.getCause() : error;
         if (failure instanceof Error || executorClosed() || !instance.hasFallback()) {
             getFuture().completeExceptionally(failure);
-        } else if (lifecycle.claimFailureFallback(false)) {
+        } else if (lifecycle.claimFailureFallback(false, failure)) {
             startFallback(context, nodeContext, failure);
         }
     }
@@ -415,7 +449,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         // Rejection by a closed executor is misuse or shutdown, not overload: report it.
         if (allowFallback && !executorClosed() && instance != null
                 && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
-            if (!lifecycle.claimFailureFallback(true)) return;
+            if (!lifecycle.claimFailureFallback(true, rejection)) return;
             log.warn("DagFlow node [{}] rejected by its executor, running fallback", name, rejection);
             startFallback(context, nodeContext, rejection);
             return;
@@ -486,9 +520,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
             if (error == null) DagFlowTracing.endSpanOk(span);
             else DagFlowTracing.endSpanError(span, error);
         });
-        if (replayCollector != null) {
-            replayCollector.onNodeStart(name);
-        }
+        emitEvent(DagFlowEvent.Type.START, 1, 0, null, false, null, 0L);
         attemptExecute(future, supplier, span, context, allowFallback, 0, null);
     }
 
@@ -509,6 +541,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
             if (attempt > 0) {
                 log.warn("DagFlow node [{}] retry {}/{}", name, attempt, maxRetries);
             }
+            attemptCounter.incrementAndGet();
             R result = supplier.get();
             if (!completeAttempt(future, result)) return;
         } catch (Throwable e) {
@@ -520,6 +553,9 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
                     long factor = 1L << Math.min(attempt, 30);
                     delayMillis = delayMillis > Long.MAX_VALUE / factor ? Long.MAX_VALUE : delayMillis * factor;
                 }
+                int retriesSoFar = retryCounter.incrementAndGet();
+                DagFlowTracing.recordRetry(span, attempt + 2L);
+                emitEvent(DagFlowEvent.Type.RETRY, attempt + 2, retriesSoFar, null, false, failure, 0L);
                 Context retryContext = Context.current();
                 Runnable next = wrapContext(() -> {
                     try {
@@ -540,7 +576,9 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
             // All retries exhausted — try fallback
             Throwable finalException = failure;
             if (!(failure instanceof Error) && allowFallback && instance != null && ((DagFlowCommand<C, ?>) instance).hasFallback()) {
-                if (!lifecycle.claimFailureFallback(false)) return;
+                if (!lifecycle.claimFailureFallback(false, failure)) return;
+                DagFlowTracing.recordFallback(span, failure);
+                emitEvent(DagFlowEvent.Type.FALLBACK, attemptCounter.get(), retryCounter.get(), null, true, failure, 0L);
                 try {
                     R fallbackResult = ((DagFlowCommand<C, R>) instance).fallback(context, failure);
                     lifecycle.markFallbackCompleted();
@@ -561,7 +599,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
 
     @SuppressWarnings("unchecked")
     <B extends BatchCommand<C, P, R>, P, R> void batchExecute(C context, Context nodeContext, Span nodeSpan) {
-        if (replayCollector != null) replayCollector.onNodeStart(name);
+        emitEvent(DagFlowEvent.Type.START, 1, 0, null, false, null, 0L);
         B batchNode = (B) this.instance;
         Executor executor = getExecutor();
         BatchStrategy strategy = batchNode.batchStrategy();

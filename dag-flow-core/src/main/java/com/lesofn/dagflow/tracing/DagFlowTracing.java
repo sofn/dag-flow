@@ -30,6 +30,11 @@ public final class DagFlowTracing {
     public static final AttributeKey<String> ATTR_NODE_TYPE = AttributeKey.stringKey("dagflow.node.type");
     public static final AttributeKey<Long> ATTR_BATCH_SIZE = AttributeKey.longKey("dagflow.batch.size");
     public static final AttributeKey<String> ATTR_BATCH_PARAM = AttributeKey.stringKey("dagflow.batch.param");
+    public static final AttributeKey<Long> ATTR_RETRY_COUNT = AttributeKey.longKey("dagflow.retry.count");
+    public static final AttributeKey<Long> ATTR_ATTEMPT_COUNT = AttributeKey.longKey("dagflow.attempt.count");
+    public static final AttributeKey<Boolean> ATTR_DEGRADED = AttributeKey.booleanKey("dagflow.degraded");
+    public static final AttributeKey<Long> ATTR_ATTEMPT = AttributeKey.longKey("dagflow.attempt");
+    public static final AttributeKey<Long> ATTR_BATCH_FAILED = AttributeKey.longKey("dagflow.batch.failed");
 
     private static volatile OpenTelemetry openTelemetry;
 
@@ -90,6 +95,32 @@ public final class DagFlowTracing {
                 .setSpanKind(SpanKind.INTERNAL)
                 .setAttribute(ATTR_NODE_NAME, nodeName)
                 .startSpan();
+    }
+
+    /** Record a retry event on the node span. */
+    public static void recordRetry(Span span, long upcomingAttempt) {
+        if (span != null) {
+            span.setAttribute(ATTR_ATTEMPT, upcomingAttempt);
+            span.addEvent("dagflow.retry");
+        }
+    }
+
+    /** Record a fallback (degradation) event on the node span. */
+    public static void recordFallback(Span span, Throwable cause) {
+        if (span != null) {
+            span.setAttribute(ATTR_DEGRADED, true);
+            span.addEvent("dagflow.fallback");
+            if (cause != null) span.recordException(cause);
+        }
+    }
+
+    /** Populate final attempt/retry/degradation summary attributes on the node span. */
+    public static void markSummary(Span span, long attemptCount, long retryCount, boolean degraded) {
+        if (span != null) {
+            span.setAttribute(ATTR_ATTEMPT_COUNT, attemptCount);
+            span.setAttribute(ATTR_RETRY_COUNT, retryCount);
+            if (degraded) span.setAttribute(ATTR_DEGRADED, true);
+        }
     }
 
     /**

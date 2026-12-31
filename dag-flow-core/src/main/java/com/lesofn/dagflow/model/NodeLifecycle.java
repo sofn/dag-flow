@@ -21,6 +21,7 @@ final class NodeLifecycle {
     private boolean fallbackCompleted;
     private boolean recorded;
     private Throwable timeoutFailure;
+    private Throwable fallbackCause;
 
     NodeState state() {
         return state;
@@ -32,6 +33,10 @@ final class NodeLifecycle {
 
     synchronized Throwable timeoutFailure() {
         return timeoutFailure;
+    }
+
+    synchronized Throwable fallbackCause() {
+        return fallbackCause;
     }
 
     /** Claim the INIT -> RUNNING transition. Only one starter wins. */
@@ -76,16 +81,18 @@ final class NodeLifecycle {
         phase = hasFallback ? Phase.FALLBACK : Phase.TERMINAL;
         if (hasFallback) {
             fallbackClaimed = true;
+            fallbackCause = failure;
         }
         return true;
     }
 
     /** Claim the single fallback for a business failure, batch failure or executor rejection. */
-    synchronized boolean claimFailureFallback(boolean markStopping) {
+    synchronized boolean claimFailureFallback(boolean markStopping, Throwable cause) {
         if (stopping || fallbackClaimed || completionClaimed || phase == Phase.TERMINAL) {
             return false;
         }
         fallbackClaimed = true;
+        fallbackCause = cause;
         phase = Phase.FALLBACK;
         if (markStopping) {
             stopping = true;

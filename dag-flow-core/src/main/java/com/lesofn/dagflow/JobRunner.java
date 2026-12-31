@@ -7,6 +7,7 @@ import com.lesofn.dagflow.error.DagFlowErrorHandler;
 import com.lesofn.dagflow.error.ErrorDecision;
 import com.lesofn.dagflow.exception.DagFlowCycleException;
 import com.lesofn.dagflow.exception.DagFlowRunException;
+import com.lesofn.dagflow.listener.DagFlowListener;
 import com.lesofn.dagflow.model.DagNode;
 import com.lesofn.dagflow.model.DagNodeCheck;
 import com.lesofn.dagflow.model.DagNodeFactory;
@@ -19,6 +20,7 @@ import io.opentelemetry.context.Scope;
 import lombok.extern.slf4j.Slf4j;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -42,6 +44,7 @@ public class JobRunner<C extends DagFlowContext> {
     private DagFlowErrorHandler<C> errorHandler;
     private boolean failFast;
     private ContextPropagator contextPropagator;
+    private List<DagFlowListener> listeners = List.of();
     private volatile Collection<DagNode<C, ?>> runningNodes = java.util.List.of();
     private volatile boolean cancelled;
 
@@ -54,6 +57,10 @@ public class JobRunner<C extends DagFlowContext> {
     void setFailFast(boolean enabled) { failFast = enabled; }
 
     void setContextPropagator(ContextPropagator propagator) { this.contextPropagator = propagator; }
+
+    void setListeners(List<DagFlowListener> listeners) {
+        this.listeners = listeners == null ? List.of() : new ArrayList<>(listeners);
+    }
 
     /**
      * Get the replay record after execution (null if replay was not enabled).
@@ -85,6 +92,14 @@ public class JobRunner<C extends DagFlowContext> {
 
         // Replay collector (null when disabled — zero overhead)
         DagFlowReplayCollector collector = replayEnabled ? new DagFlowReplayCollector() : null;
+        List<DagFlowListener> runListeners;
+        if (collector != null) {
+            List<DagFlowListener> combined = new ArrayList<>(listeners);
+            combined.add(collector);
+            runListeners = List.copyOf(combined);
+        } else {
+            runListeners = List.copyOf(listeners);
+        }
 
         Span dagSpan = DagFlowTracing.startDagSpan(nodes.size());
         Context dagContext = Context.current().with(dagSpan);
@@ -92,7 +107,7 @@ public class JobRunner<C extends DagFlowContext> {
             //设置 OTel 父上下文到每个节点
             for (DagNode<C, ?> node : nodes) {
                 node.setParentTraceContext(dagContext);
-                node.setReplayCollector(collector);
+                node.setListeners(runListeners);
                 node.setContextPropagation(contextPropagator, contextSnapshot);
             }
 

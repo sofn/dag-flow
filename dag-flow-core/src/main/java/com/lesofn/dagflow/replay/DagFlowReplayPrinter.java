@@ -75,8 +75,9 @@ public final class DagFlowReplayPrinter {
                 }
             }
 
+            String typeLabel = shortType(node.getNodeType()) + (node.isDegraded() ? ", DEGRADED" : "");
             sb.append(String.format("%-" + nameWidth + "s |%s| %3d-%4dms [%s]%n",
-                    node.getNodeName(), bar, startOff, endOff, shortType(node.getNodeType())));
+                    node.getNodeName(), bar, startOff, endOff, typeLabel));
         }
 
         appendDivider(sb, nameWidth);
@@ -137,9 +138,10 @@ public final class DagFlowReplayPrinter {
                 }
             }
 
+            String typeLabel = shortType(node.getNodeType()) + (node.isDegraded() ? "*DEGRADED" : "");
             sb.append(String.format("%-" + nameWidth + "s %s %4dms  %-6s %s%n",
                     node.getNodeName(), bar, node.getDurationMs(),
-                    shortType(node.getNodeType()), node.getThreadName()));
+                    typeLabel, node.getThreadName()));
         }
 
         appendDivider(sb, nameWidth);

@@ -193,6 +193,7 @@ public class DagFlowReplayController {
                             .map(DagFlowReplayController::escapeHtml)
                             .collect(Collectors.joining(", "));
             String statusText = node.getState().name();
+            if (node.isDegraded()) statusText += " (DEGRADED, retries=" + node.getRetryCount() + ")";
             if (node.getErrorMessage() != null) statusText += ": " + escapeHtml(node.getErrorMessage());
             html.append("<tr>")
                     .append("<td><code>").append(escapedNodeName).append("</code></td>")
