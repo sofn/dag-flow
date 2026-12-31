@@ -200,6 +200,36 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return this;
     }
 
+    /**
+     * Declare optional dependencies by node name. The current node waits for them to finish,
+     * but still executes if they fail, time out or are cancelled. Inside the node (and in result
+     * lookups via {@link JobRunner#getResult(String)}), a failed optional dependency's result is null.
+     * Upstream nodes that succeeded (or succeeded via their own fallback) provide their normal result.
+     * Optional edges participate in cycle detection and execution ordering.
+     */
+    public JobBuilder<C> dependOptional(String... depends) {
+        if (this.currentNode == null) {
+            throw new DagFlowBuildException("please add node");
+        }
+        for (String depName : depends) {
+            DagNode<C, ?> depNode = nodeFactory.getByNodeName(depName);
+            this.currentNode.addOptionalDepend(depNode);
+        }
+        return this;
+    }
+
+    /** Declare optional dependencies by command class (auto-creating unregistered classes like depend(Class...)). */
+    public JobBuilder<C> dependOptional(Class<? extends DagFlowCommand<C, ?>>... depends) {
+        if (this.currentNode == null) {
+            throw new DagFlowBuildException("please add node");
+        }
+        for (Class<? extends DagFlowCommand<C, ?>> depClass : depends) {
+            DagNode<C, ?> depNode = nodeFactory.findOrCreateByClass(depClass);
+            this.currentNode.addOptionalDepend(depNode);
+        }
+        return this;
+    }
+
     /** Bind bean dependencies to a specific context when multiple contexts coexist. */
     public JobBuilder<C> springContext(Object context) {
         nodeFactory.setSpringContext(java.util.Objects.requireNonNull(context));

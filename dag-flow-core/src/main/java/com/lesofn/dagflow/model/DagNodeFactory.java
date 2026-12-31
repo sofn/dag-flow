@@ -310,6 +310,7 @@ public class DagNodeFactory<C extends DagFlowContext> {
 
         for (DagNode original : originals) {
             DagNode copy = oldToNew.get(original);
+            copy.getOptionalDependNames().addAll((Set<String>) original.getOptionalDependNames());
             for (DagNode dep : (Set<DagNode>) original.getDepends()) {
                 DagNode depCopy = oldToNew.get(dep);
                 if (depCopy != null) {

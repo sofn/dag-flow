@@ -75,6 +75,12 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
     private Set<DagNode<C, ?>> depends = new LinkedHashSet<>();
 
     /**
+     * Names of dependencies declared via dependOptional. Edges are also kept in {@link #depends}
+     * so cycle detection and execution ordering treat them as graph dependencies.
+     */
+    private Set<String> optionalDependNames = new LinkedHashSet<>();
+
+    /**
      * 异步结果
      */
     private volatile CompletableFuture<Object> future;
@@ -227,6 +233,17 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
 
     public boolean addDepends(DagNode<C, ?>[] depends) {
         return this.depends.addAll(Arrays.asList(depends));
+    }
+
+    public boolean addOptionalDepend(DagNode<C, ?> depend) {
+        if (depend == null) return false;
+        boolean added = this.depends.add(depend);
+        this.optionalDependNames.add(depend.getName());
+        return added;
+    }
+
+    public boolean isOptionalDepend(DagNode<C, ?> depend) {
+        return depend != null && this.optionalDependNames.contains(depend.getName());
     }
 
     /**

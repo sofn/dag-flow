@@ -45,6 +45,7 @@ public class JobRunner<C extends DagFlowContext> {
     private boolean failFast;
     private ContextPropagator contextPropagator;
     private List<DagFlowListener> listeners = List.of();
+    private java.util.Set<String> optionalDepNames = java.util.Set.of();
     private volatile Collection<DagNode<C, ?>> runningNodes = java.util.List.of();
     private volatile boolean cancelled;
 
@@ -111,6 +112,20 @@ public class JobRunner<C extends DagFlowContext> {
                 node.setContextPropagation(contextPropagator, contextSnapshot);
             }
 
+            // Compute optional-only nodes (declared optional by at least one node and required by none):
+            // their failures are tolerated by the DAG completion barrier and failFast.
+            java.util.Set<String> optionalDepNames = new java.util.HashSet<>();
+            java.util.Set<String> requiredDepNames = new java.util.HashSet<>();
+            for (DagNode<C, ?> node : nodes) {
+                for (DagNode<C, ?> dep : node.getDepends()) {
+                    if (node.isOptionalDepend(dep)) optionalDepNames.add(dep.getName());
+                    else requiredDepNames.add(dep.getName());
+                }
+            }
+            this.optionalDepNames = java.util.Set.copyOf(optionalDepNames);
+            java.util.Set<String> optionalOnlyNames = new java.util.HashSet<>(optionalDepNames);
+            optionalOnlyNames.removeAll(requiredDepNames);
+
             //Phase 1: 注册所有节点 future，并为有依赖的节点绑定触发链
             for (DagNode<C, ?> node : nodes) {
                 futureMap.put(node.getName(), node.getFuture());
@@ -128,16 +143,38 @@ public class JobRunner<C extends DagFlowContext> {
                     collector.registerNode(node.getName(), node.getCommandType(), deps);
                 }
                 if (!node.getDepends().isEmpty()) {
-                    CompletableFuture<?>[] depFutures = node.getDepends().stream()
-                            .map(DagNode::getFuture)
+                    List<DagNode<C, ?>> requiredDeps = node.getDepends().stream()
+                            .filter(dep -> !node.isOptionalDepend(dep))
+                            .collect(Collectors.toList());
+                    // A required dependency failure propagates immediately (existing behavior).
+                    for (DagNode<C, ?> requiredDep : requiredDeps) {
+                        requiredDep.getFuture().whenComplete((value, failure) -> {
+                            if (failure != null) node.getFuture().completeExceptionally(failure);
+                        });
+                    }
+                    // Start only once ALL dependencies (required and optional) have terminated,
+                    // because CompletableFuture.allOf on raw futures completes early on first failure.
+                    CompletableFuture<?>[] settledDeps = node.getDepends().stream()
+                            .map(dep -> dep.getFuture().handle((value, failure) -> Boolean.TRUE))
                             .toArray(CompletableFuture[]::new);
-
-                    CompletableFuture.allOf(depFutures).whenComplete((v, e) -> {
-                        if (e != null) {
-                            node.getFuture().completeExceptionally(e);
-                        } else {
-                            node.startNode(context);
+                    CompletableFuture.allOf(settledDeps).whenComplete((v, e) -> {
+                        if (node.getFuture().isDone()) return;
+                        for (DagNode<C, ?> requiredDep : requiredDeps) {
+                            CompletableFuture<Object> depFuture = requiredDep.getFuture();
+                            if (depFuture.isCompletedExceptionally() || depFuture.isCancelled()) {
+                                Throwable cause = null;
+                                try {
+                                    depFuture.join();
+                                } catch (Throwable failure) {
+                                    cause = failure instanceof java.util.concurrent.CompletionException && failure.getCause() != null
+                                            ? failure.getCause() : failure;
+                                }
+                                node.getFuture().completeExceptionally(cause != null ? cause
+                                        : new IllegalStateException("Required dependency failed: " + requiredDep.getName()));
+                                return;
+                            }
                         }
+                        node.startNode(context);
                     });
                 }
             }
@@ -146,9 +183,15 @@ public class JobRunner<C extends DagFlowContext> {
             this.runningNodes = nodes;
             if (cancelled) cancel();
             context.setRunner(this);
-            CompletableFuture<Void> allFuture = CompletableFuture.allOf(this.futureMap.values().toArray(new CompletableFuture[]{}));
+            CompletableFuture<?>[] barrierFutures = nodes.stream()
+                    .map(node -> optionalOnlyNames.contains(node.getName())
+                            ? node.getFuture().handle((value, failure) -> (Object) null)
+                            : (CompletableFuture<?>) node.getFuture())
+                    .toArray(CompletableFuture[]::new);
+            CompletableFuture<Void> allFuture = CompletableFuture.allOf(barrierFutures);
             if (failFast) {
                 nodes.forEach(node -> node.getFuture().whenComplete((v, error) -> {
+                    if (error != null && optionalOnlyNames.contains(node.getName())) return;
                     // Preserve get()'s ExecutionException contract for cancelled nodes as well.
                     Throwable failure = error instanceof java.util.concurrent.CancellationException
                             ? new java.util.concurrent.CompletionException(error) : error;
@@ -264,11 +307,19 @@ public class JobRunner<C extends DagFlowContext> {
             Thread.currentThread().interrupt();
             throw new DagFlowRunException("node interrupted: " + nodeName, e);
         } catch (ExecutionException e) {
+            if (optionalDepNames.contains(nodeName)) {
+                return null;
+            }
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException) {
                 throw (RuntimeException) cause;
             }
             throw new DagFlowRunException("node run error: " + nodeName, cause);
+        } catch (java.util.concurrent.CancellationException e) {
+            if (optionalDepNames.contains(nodeName)) {
+                return null;
+            }
+            throw e;
         }
     }
 
