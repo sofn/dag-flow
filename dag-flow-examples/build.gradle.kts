@@ -7,6 +7,7 @@ dependencies {
     implementation(project(":dag-flow-resilience4j"))
     implementation(project(":dag-flow-sentinel"))
     implementation(project(":dag-flow-spring-cloud-circuitbreaker"))
+    implementation("org.springframework.ai:spring-ai-openai:2.0.4")
 
     implementation("org.springframework:spring-context:7.0.12")
     implementation("org.springframework.cloud:spring-cloud-commons:5.0.6")
@@ -92,4 +93,18 @@ tasks.register<JavaExec>("runConcurrentBuilder") {
     description = "Run the thread-safe builder concurrency example"
     classpath = sourceSets.main.get().runtimeClasspath
     mainClass.set("com.lesofn.dagflow.examples.ConcurrentBuilderExample")
+}
+
+tasks.register<JavaExec>("runRoadmapP0") {
+    group = "application"
+    description = "Run the P0 roadmap capabilities example"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.lesofn.dagflow.examples.RoadmapP0Example")
+}
+
+tasks.register<JavaExec>("runSpringAi") {
+    group = "application"
+    description = "Call configured Spring AI primary and backup models"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("com.lesofn.dagflow.examples.SpringAiOrchestrationExample")
 }
