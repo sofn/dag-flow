@@ -51,13 +51,17 @@ class RoadmapRaceStressSpec extends Specification {
                         shared = DagFlowExecutor.custom(new DagFlowExecutorConfig().asyncExecutor(pool).calcExecutor(pool))
                     }
                     boolean cancel = random.nextInt(6) == 0
+                    boolean close = !cancel && random.nextInt(10) == 0
                     def builder = new JobBuilder<Ctx>().executor(shared).enableReplay()
                             .contextPropagator(ContextPropagator.of(REQUEST)).failFast(random.nextBoolean())
                             .dagTimeout(Duration.ofSeconds(2))
                     int count = 2 + random.nextInt(6)
                     builder.listener({ DagFlowEvent event ->
                         events.add(event)
-                        if (cancel && event.type == DagFlowEvent.Type.START && event.nodeName == 'n0') context.cancel()
+                        if (event.type == DagFlowEvent.Type.START && event.nodeName == 'n0') {
+                            if (cancel) context.cancel()
+                            if (close) Thread.startVirtualThread { shared.close(0, TimeUnit.SECONDS) }
+                        }
                     })
                     for (int n = 0; n < count; n++) {
                         int behavior = random.nextInt(4)
@@ -85,9 +89,10 @@ class RoadmapRaceStressSpec extends Specification {
                             }
                             builder.node(name, command).retry(1, RetryBackoff.exponential(Duration.ofMillis(1), Duration.ofMillis(2), 0.3d))
                         } else if (behavior == 2) {
+                            BatchStrategy selectedStrategy = [BatchStrategy.ALL, BatchStrategy.PARTIAL, BatchStrategy.ANY, BatchStrategy.atLeast(2)][random.nextInt(4)]
                             def batch = new BatchCommand<Ctx, Integer, String>() {
                                 Set<Integer> batchParam(Ctx c) { [1, 2, 3] as LinkedHashSet }
-                                BatchStrategy batchStrategy() { BatchStrategy.PARTIAL }
+                                BatchStrategy batchStrategy() { selectedStrategy }
                                 String run(Ctx c, Integer item) {
                                     if (REQUEST.get() != request) throw new AssertionError('batch context')
                                     if (item == 1) throw new IllegalArgumentException('partial')
@@ -120,7 +125,7 @@ class RoadmapRaceStressSpec extends Specification {
                         owned.forEach { it.shutdownNow() }
                         client.forEach { it.cancel(true) }
                     }
-                    if (!cancel && failure != null) {
+                    if (!cancel && !close && failure != null) {
                         // Node-level timeout is configured on some functions without fallback.
                         if (!(failure instanceof TimeoutException) && !(failure instanceof CancellationException)) {
                             throw new AssertionError(request + ' mode=' + mode + ' unexpected failure', failure)

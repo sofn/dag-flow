@@ -49,6 +49,11 @@ public final class SpringAiOrchestrationExample {
     }
 
     public static ModelHandle model(String baseUrl, String apiKey, String model) {
+        return model(baseUrl, apiKey, model, builder -> {});
+    }
+
+    public static ModelHandle model(String baseUrl, String apiKey, String model,
+            org.springframework.ai.openai.http.okhttp.OpenAiHttpClientBuilderCustomizer customizer) {
         java.util.List<java.util.concurrent.ExecutorService> dispatchers = new java.util.ArrayList<>();
         OpenAiChatModel chat = OpenAiChatModel.builder().options(OpenAiChatOptions.builder().baseUrl(baseUrl).apiKey(apiKey)
                 .model(model).timeout(Duration.ofSeconds(8)).maxRetries(0).build())
@@ -56,6 +61,7 @@ public final class SpringAiOrchestrationExample {
                     var dispatcher = java.util.concurrent.Executors.newCachedThreadPool();
                     dispatchers.add(dispatcher);
                     builder.dispatcherExecutorService(dispatcher).maxIdleConnections(0).keepAliveDuration(Duration.ofSeconds(30));
+                    customizer.customize(builder);
                 }).build();
         return new ModelHandle(chat, dispatchers);
     }
