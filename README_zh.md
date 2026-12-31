@@ -316,10 +316,12 @@ public class FastBatchFetch implements BatchCommand<MyContext, Long, String> {
 在虚拟线程或无界线程池下，默认会一次性提交全部批量子项。通过 `.maxConcurrency(n)` 限制同时执行（in-flight）的子项数：
 
 ```java
-builder.node("recall", recallBatch).maxConcurrency(20);   // 最多 20 个子项同时执行
+builder.node("recall", recallBatch).maxConcurrency(20);   // 最多 20 个逻辑子项进行中
 ```
 
-当 `ANY`/`atLeast(n)` 已达标、节点超时或节点被取消后，尚未开始的子项不再派发。
+当 `ANY`/`atLeast(n)` 已达标、节点超时或节点被取消后，尚未开始的子项不再派发。`ALL` 在第一个子项最终失败时停止派发剩余子项，并取消已提交的工作，再传播异常或执行降级。
+
+`maxConcurrency` 限制逻辑上的进行中子项（含重试）。若超时后的旧客户端调用忽略中断，它可能与重试重叠，导致下游物理请求数超过该逻辑上限。请设置客户端自身的请求期限，需要严格限制物理请求数时使用客户端隔离仓。
 
 #### 批量执行线程池
 
@@ -655,7 +657,7 @@ try (JobBuilder<MyContext> builder = new JobBuilder<MyContext>()) {
 
 - 也可在命令上重写 `default Duration attemptTimeout()`；Builder 的 `.attemptTimeout(...)` 优先。
 - 单次尝试超时后抛出 `java.util.concurrent.TimeoutException`，中断该次尝试线程，并按正常重试 / `retryWhen` / fallback 规则处理，不影响其他尝试。
-- 配置了 `attemptTimeout` 的尝试在独立虚拟线程上执行，因此即使业务代码忽略中断，也不会阻塞节点工作线程或耗尽线程池；中断本身对业务仍是协作式的。
+- 配置了 `attemptTimeout` 的尝试仍在节点配置的执行器上执行，保持线程类型和并发上限。不响应中断的旧调用会继续占用工作线程，重试需要有空闲线程；请同时配置客户端请求期限及节点或 DAG 总超时。
 - 节点 `timeout(...)` 和 `dagTimeout(...)` 仍限制总预算；取消与节点超时也会立即解除对进行中尝试的等待。
 
 ## 可选依赖（dependOptional）
@@ -705,7 +707,7 @@ ContextPropagator combined = ContextPropagator.combine(      // 组合 MDC 与�
 | `FALLBACK` | 已认领 fallback（重试耗尽、超时、批量失败或线程池拒绝） | `error`（原因，超时为 `TimeoutException`）、`attempt`（已执行尝试数） |
 | `END` | 节点到达终态（`run()` 返回前保证已发布） | `state`（`NodeState`）、`degraded`、`attempt`、`retryCount`、`durationMs`、`error` |
 
-- 监听回调使用捕获的调用方上下文，外部线程取消时的 END 事件也会传递上下文。监听器抛出的异常会被捕获记录，不影响 DAG 和其他监听器。指标统计、日志与告警都可直接基于这一个接口实现。
+- 监听回调使用捕获的调用方上下文，外部线程取消时的 END 事件也会传递上下文。监听器抛出的异常会被捕获记录，不影响 DAG 和其他监听器。指标统计、日志与告警都可直接基于这一个接口实现。监听回调应快速返回：框架等待终态通知完成，因此慢监听器仍会延迟它所属的请求。超时计时线程只负责触发，取消与监听逻辑在其他线程执行，不拖延无关请求的截止时间。
 - **回放**：`NodeReplayRecord` 新增 `getAttemptCount()`、`getRetryCount()`、`isDegraded()`。fallback 成功的节点 `degraded=true` 且甘特图标记 `DEGRADED`；节点超时后 fallback 成功仍保留 `state = TIMEOUT` 且 `degraded = true`。
 - **OpenTelemetry**：节点 Span 增加 `dagflow.attempt.count`、`dagflow.retry.count`、`dagflow.degraded` 属性以及 `dagflow.retry`、`dagflow.fallback` 事件（fallback 原因同时记录 exception 事件），使降级流量可以被监控检索出来。
 
@@ -956,7 +958,7 @@ public class FetchOrder implements AsyncCommand<OrderContext, Order> {
 ```
 
 - 节点失败且重试耗尽、节点超时或有界线程池拒绝提交时调用 fallback(context, cause)。Error 不进入 fallback。
-- 每个节点最多启动一次 fallback，批量失败、批量任务被拒绝或 `batchParam` 异常也会进入 fallback。超时与被拒绝时的 fallback 在虚拟线程上运行（普通失败的 fallback 在节点执行线程上运行）。虚拟线程上的 fallback 不受节点线程池线程数限制，大量节点同时降级时请在 fallback 内使用 `Bulkhead` 或信号量保护备用服务（整体上限仍由 `dagTimeout` 保证）。
+- 每个节点最多启动一次 fallback，批量失败、批量任务被拒绝或 `batchParam` 异常也会进入 fallback。超时、拒绝、异步 stage 和受单次超时监督的尝试，其 fallback 在虚拟线程上运行；普通未受监督的失败 fallback 在节点执行线程上运行。虚拟线程上的 fallback 不受节点线程池线程数限制，大量节点同时降级时请在 fallback 内使用 `Bulkhead` 或信号量保护备用服务（整体上限仍由 `dagTimeout` 保证）。
 - fallback 成功时，节点返回降级结果。
 - 下游可将降级结果作为正常结果使用。
 - fallback 自身失败时继续传播异常。
@@ -995,7 +997,7 @@ String result = builder.run(context).getResult(profile);
 
 `builder.validate()` 在不执行命令、不启动线程的情况下检查环、缺失依赖、超时配置及批量配置。`describe()` 返回不可变结构，`toMermaid()` 输出图：实线表示必需依赖、虚线表示可选依赖，自动生成 ID 并转义节点名称。
 
-外层节点占用平台线程时，嵌套执行同一个共享执行器的 DAG 会直接失败，避免饥饿挂起。内层使用独立执行器或虚拟线程，并配置 `dagTimeout`；命令直接使用的外部线程池由应用自行处理嵌套和关闭。
+内层或外层配置了 `dagTimeout`（旧版 Builder 总超时也算）时，允许同步嵌套共享同一个平台执行器，并打印线程池饥饿风险的警告。两者都没有 DAG 总超时时才拒绝。需要保证内层独立推进时使用独立执行器；协作式 I/O 可用虚拟线程。命令直接使用的外部线程池仍由应用自行处理嵌套和关闭。
 
 ## 退避上限与抖动
 
@@ -1024,6 +1026,8 @@ dagflow:
     sync-threads: 2
     queue-capacity: 100
 ```
+
+工厂创建的服务可以在同一个平台池上嵌套调用，只需在内层或外层设置 DAG 总超时，例如外层使用 `factory.<MyContext>newBuilder().dagTimeout(Duration.ofSeconds(2))`。
 
 自定义 `DagFlowExecutor` bean 优先。`queue-capacity=0` 表示无界队列；虚拟线程模式下 async/calc 使用虚拟线程，平台池大小和队列配置不生效。`replay-auto-save=false` 仍记录工厂创建的执行，但不保存。直接 `new JobBuilder` 仍使用自身配置。
 

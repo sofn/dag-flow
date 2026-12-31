@@ -318,10 +318,12 @@ public class FastBatchFetch implements BatchCommand<MyContext, Long, String> {
 Large batches on virtual threads or unbounded pools otherwise submit every item at once. Bound concurrent in-flight items with `.maxConcurrency(n)`:
 
 ```java
-builder.node("recall", recallBatch).maxConcurrency(20);   // at most 20 items in flight
+builder.node("recall", recallBatch).maxConcurrency(20);   // at most 20 logical items in flight
 ```
 
-Items that have not started are never dispatched once `ANY`/`atLeast(n)` completes, on timeout or on cancellation.
+Items that have not started are never dispatched once `ANY`/`atLeast(n)` completes, on timeout or on cancellation. `ALL` stops dispatching remaining items on its first final item failure and cancels submitted work before returning the error or invoking fallback.
+
+`maxConcurrency` limits logical in-flight items, including their retries. If a timed-out client ignores interruption, the old physical call may overlap its retry, so downstream request concurrency can exceed that logical limit. Set client-level request deadlines and use a client bulkhead when a strict physical request limit is required.
 
 #### Batch Executor
 
@@ -767,7 +769,7 @@ public class FetchOrder implements AsyncCommand<OrderContext, Order> {
 - Downstream nodes see the fallback result as a normal result
 - If fallback itself throws, the exception propagates as usual
 - `hasFallback()` must return `true` to activate the fallback mechanism
-- Fallback starts at most once per node and also covers batch item failures, rejected batch items and `batchParam` errors. Timeout and rejection fallbacks run on a virtual thread (ordinary failure fallbacks run on the node's execution thread). Because virtual-thread fallbacks are not bounded by the node pool's thread count, protect the backup service with a `Bulkhead` or semaphore inside the fallback when many nodes degrade at once (the overall DAG remains bounded by `dagTimeout`).
+- Fallback starts at most once per node and also covers batch item failures, rejected batch items and `batchParam` errors. Timeout, rejection, stage and supervised-attempt fallbacks run on a virtual thread; ordinary unsupervised failure fallbacks run on the node's execution thread. Because virtual-thread fallbacks are not bounded by the node pool's thread count, protect the backup service with a `Bulkhead` or semaphore inside the fallback when many nodes degrade at once (the overall DAG remains bounded by `dagTimeout`).
 
 **Combining retry + fallback:**
 
@@ -795,7 +797,7 @@ try (JobBuilder<MyContext> builder = new JobBuilder<MyContext>()) {
 
 - A command can also declare `default Duration attemptTimeout()`; builder `.attemptTimeout(...)` overrides it.
 - When an attempt times out, the attempt fails with `java.util.concurrent.TimeoutException`, its running thread is interrupted, and the normal retry / `retryWhen` / fallback policy is applied. Other attempts are unaffected.
-- Supervised attempts run on dedicated virtual threads so an attempt that ignores interrupts cannot block the node worker or starve the pool with waiting workers; interruption is still cooperative for the business code itself.
+- Supervised attempts execute on the node’s configured executor, preserving its thread type and concurrency limit. A timed-out call that ignores interruption continues occupying its worker; retries need available workers. Configure the client’s own request deadline and a node or DAG timeout to bound the overall request.
 - Node-level `timeout(...)` and `dagTimeout(...)` still cap the total execution budget. Cancellation and node timeout also cancel in-flight attempt waits immediately.
 
 ### Optional Dependencies
@@ -849,7 +851,7 @@ Attach one or more `DagFlowListener`s with `builder.listener(...)`. Each node em
 | `END` | Node reached its terminal outcome (guaranteed published before `run()` returns) | `state` (`NodeState`), `degraded`, `attempt` (attempts started), `retryCount`, `durationMs`, `error` |
 
 - Listeners are also notified for skipped nodes (`END` with `state == SKIPPED`). Callbacks receive the captured caller context, including END notifications caused by cancellation from another thread. Exceptions thrown by a listener are logged and never interrupt DAG execution or other listeners.
-- Build metrics, structured logs or alerting on this single interface, e.g. track `FALLBACK`/`degraded` rates and retry rates per node name.
+- Build metrics, structured logs or alerting on this single interface, e.g. track `FALLBACK`/`degraded` rates and retry rates per node name. Keep callbacks fast: the framework waits for terminal notifications before returning the associated run, so slow listeners delay their own request. Timeout trigger threads do not run listener or cancellation callbacks, so an unrelated request’s deadline is not delayed by them.
 - **Replay:** `NodeReplayRecord` now exposes `getAttemptCount()`, `getRetryCount()` and `isDegraded()`. Nodes that succeeded via fallback show `degraded = true` (and `[..., DEGRADED]` in `toGantt()`/`toTimeline()`); a node timeout followed by successful fallback still keeps `state = TIMEOUT` alongside `degraded = true`. Fallback execution details are visible even when replay is off via the listener.
 - **OpenTelemetry tracing:** node spans carry `dagflow.attempt.count`, `dagflow.retry.count` and `dagflow.degraded` (when degraded) attributes, plus `dagflow.retry` and `dagflow.fallback` span events (the fallback cause is also recorded as an exception event). A node that degrades via fallback keeps its served status (`OK` for normal-result fallback, `ERROR` for timeout fallback) while `dagflow.degraded` and `dagflow.fallback` make degraded traffic queryable.
 
@@ -873,7 +875,7 @@ Stages participate in retry, fallback, attempt timeout, node timeout and cancell
 
 Call `builder.validate()` before accepting requests to detect cycles, missing graph dependencies, invalid timeout configuration and batch concurrency applied to non-batch commands. It starts no commands or executor workers. `builder.describe()` returns an immutable graph; `builder.toMermaid()` exports it with required arrows and dotted optional edges. Generated IDs keep user node names separate from Mermaid syntax.
 
-An inner synchronous `run()` on the same platform executor is rejected while an outer node holds one of its workers, preventing the common shared-pool nesting deadlock. Give the inner DAG its own executor or use virtual threads, and set `dagTimeout`. External pools used directly by commands still require application-level ownership and nesting discipline.
+An inner synchronous `run()` can share its enclosing platform executor when either the inner or enclosing run has a `dagTimeout` (the legacy builder-wide timeout also counts). The framework logs a warning because pool starvation is still possible. Without either DAG deadline, that shared-platform nesting is rejected. Use separate executors when inner work must make progress independently; virtual threads remain appropriate for cooperative I/O. External pools used directly by commands still require application-level ownership and nesting discipline.
 
 ### Bounded backoff
 
@@ -902,6 +904,8 @@ dagflow:
     sync-threads: 2
     queue-capacity: 100             # 0 means unbounded; applies to platform pools
 ```
+
+Factory-created builders may call another factory-created service on the shared platform pool when either run has a DAG deadline; for example configure `factory.<MyContext>newBuilder().dagTimeout(Duration.ofSeconds(2))` on the outer service.
 
 A custom `DagFlowExecutor` bean takes precedence. With `virtual-threads=true`, async/calculation work uses virtual threads and the platform pool sizes and queue capacity above are unused. `replay-auto-save=false` records factory-created runs without storing them. Direct `new JobBuilder<>()` instances use their own configuration.
 

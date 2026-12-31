@@ -6,8 +6,8 @@ Based on the roadmap for `master` at `6e2508f`. This change implements the reque
 | --- | --- |
 | P0 1: caller context | `ContextPropagator`, built-in MDC and typed ThreadLocal propagation, composed once per run and restored on workers. |
 | P0 2: retry and degradation observation | `DagFlowListener` START/RETRY/FALLBACK/END events, replay attempt/retry/degraded fields and OpenTelemetry attributes/events. Applications derive metrics from listeners. |
-| P0 3: batch limits and partial success | `maxConcurrency` holds an item slot across retries; `BatchStrategy.PARTIAL` returns successful items after settlement. A nonempty batch with no successes fails or falls back; JVM Error fails the batch. |
-| P0 4: per-attempt deadline | `attemptTimeout` supervises each attempt and cancels timed-out work, with retry and fallback. Blocking calls use supervised virtual threads without holding node-pool workers. |
+| P0 3: batch limits and partial success | `maxConcurrency` holds an item slot across retries; `BatchStrategy.PARTIAL` returns successful items after settlement. A nonempty batch with no successes fails or falls back; JVM Error fails the batch. ALL stops dispatch on the first final item failure; logical limits need cooperative client deadlines to bound physical calls. |
+| P0 4: per-attempt deadline | `attemptTimeout` supervises each attempt and cancels timed-out work, with retry and fallback. Blocking calls retain the configured node executor and its concurrency limit; non-cooperative timed-out work continues occupying its worker. |
 | P0 5: optional dependencies | `dependOptional` preserves ordering and supplies null for failed optional results. Optional subtrees are excluded from the request failure barrier; required edges win duplicate declarations. |
 | P1 6: automatic replay save | `replaySink` receives complete records for success, error, IGNORE and cancellation; starter factory automatically attaches the in-memory store. |
 | P1 7: Spring executor lifecycle | `DagFlowJobBuilderFactory` uses a managed shared `DagFlowExecutor`, configurable platform pool sizes/queue or virtual threads. Context shutdown closes it and cancels unfinished runs. |
@@ -15,7 +15,7 @@ Based on the roadmap for `master` at `6e2508f`. This change implements the reque
 | P1 9: early validation and export | `validate`, immutable `DagGraph` from `describe`, and escaped Mermaid graphs including optional edges. |
 | P1 10: bounded/jittered retries | `RetryBackoff` supports capped exponential growth and bounded symmetric jitter. |
 | P1 11: typed results | `NodeRef<R>` for registration, dependencies and result lookup, with runtime validation of served result classes. |
-| P1 12: nested DAG safety | Nested blocking runs on the same platform executor are rejected; documentation explains separate/virtual executors and `dagTimeout`. |
+| P1 12: nested DAG safety | Shared-platform nested runs require an inner or enclosing DAG deadline and log a warning; documentation explains pool starvation, separate executors and virtual I/O. |
 | Atomic node outcome | Lifecycle transitions use one immutable outcome in an `AtomicReference`, including completion/fallback/cancellation ownership and recording. |
 | Periodic randomized checks | Seeded generated structures and execution modes in `stressTest`, with a daily Java 21/25 workflow and manual seed/iteration inputs. |
 | Publication artifacts | Source JARs, POM license/URL/SCM/developer metadata, and configurable `dagflowVersion` for local RC builds. |
@@ -37,3 +37,7 @@ Based on the roadmap for `master` at `6e2508f`. This change implements the reque
 This PR provides the capabilities and reproducible checks. A company repository URL and credentials are needed to publish RC1 privately; no official tag or external release is created by the build. A week of scheduled runs, a real noncritical service rollout, additional maintainers and production acceptance remain operational milestones.
 
 The Spring AI integration test validates local HTTP cancellation through the actual client adapter. Live-provider cancellation, request billing, token accounting and real retrieval service behavior must be measured with that deployment. Spring Boot 4 is verified; Spring Boot 3 compatibility is not asserted. Java 21 remains the baseline; no preview structured-concurrency API is used.
+
+## PR #2 review follow-up
+
+Per-attempt work now stays on its configured executor. Node, attempt and retry schedulers only trigger work; the JVM-wide DAG timer dispatches cancellation asynchronously. Cancellation and listener delivery execute elsewhere, while slow terminal listeners can still delay their own request. Trace failures cannot prevent terminal publication, and cancellation waits for an already-claimed result to settle. Shared-platform nesting uses the recommended deadline-and-warning policy. The examples constrain Jackson through BOM 2.21.10. `ExecutionIsolationSpec` controls cross-request listener blocking, tracing failures, result publication and batch dispatch to exercise these paths without probabilistic race loops.
