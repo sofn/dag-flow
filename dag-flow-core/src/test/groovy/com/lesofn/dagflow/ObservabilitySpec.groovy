@@ -72,6 +72,29 @@ class ObservabilitySpec extends Specification {
         record.attemptCount == 3
         record.state == NodeState.SUCCESS
         runner.replayRecord.toGantt().contains('DEGRADED')
+
+    }
+
+    def 'degradation and retry fields survive Java serialization'() {
+        given:
+        def runner = new JobBuilder<Ctx>().enableReplay()
+                .node('degradedSer', new RetryFallbackJob()).retry(2, Duration.ofMillis(5))
+                .run(new Ctx())
+
+        when:
+        def record = runner.replayRecord.nodeRecords[0]
+        def bytes = new ByteArrayOutputStream()
+        def oos = new ObjectOutputStream(bytes)
+        oos.writeObject(record)
+        oos.close()
+        def restored = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))
+                .readObject() as com.lesofn.dagflow.replay.NodeReplayRecord
+
+        then:
+        restored.degraded
+        restored.retryCount == 2
+        restored.attemptCount == 3
+        restored.state == NodeState.SUCCESS
     }
 
     def 'retry then success emits RETRY without FALLBACK and records degraded=false'() {
@@ -264,6 +287,27 @@ class ObservabilitySpec extends Specification {
         retries.get() == 1
         degraded.get() == 1
         failed.get() == 1
+
+        cleanup:
+        builder.close()
+    }
+
+    def 'listener cancellation during START preserves order for every listener'() {
+        given:
+        def context = new Ctx()
+        def observed = new ConcurrentLinkedQueue<DagFlowEvent>()
+        def builder = new JobBuilder<Ctx>()
+                .listener({ e -> if (e.type == DagFlowEvent.Type.START) context.cancel() })
+                .listener({ e -> observed.add(e) })
+                .node('work', { Ctx c -> 1 } as Function)
+
+        when:
+        builder.run(context)
+
+        then:
+        thrown(java.util.concurrent.ExecutionException)
+        observed*.type == [DagFlowEvent.Type.START, DagFlowEvent.Type.END]
+        observed.last().state == NodeState.CANCELLED
 
         cleanup:
         builder.close()

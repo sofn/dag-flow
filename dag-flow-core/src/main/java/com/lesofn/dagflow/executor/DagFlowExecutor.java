@@ -19,6 +19,26 @@ import java.util.concurrent.*;
 @Slf4j
 public class DagFlowExecutor implements AutoCloseable {
 
+    private static final ThreadLocal<DagFlowExecutor> CURRENT = new ThreadLocal<>();
+
+    /** Internal execution scope used to reject blocking nested runs on the same platform pools. */
+    public Runnable contextualize(Runnable work) {
+        return () -> {
+            DagFlowExecutor previous = CURRENT.get();
+            CURRENT.set(this);
+            try { work.run(); }
+            finally { if (previous == null) CURRENT.remove(); else CURRENT.set(previous); }
+        };
+    }
+
+    /** Fail promptly when a nested run would retain a worker needed by its own shared executor. */
+    public void checkNestedRun() {
+        if (CURRENT.get() == this && !Thread.currentThread().isVirtual()) {
+            throw new com.lesofn.dagflow.exception.DagFlowBuildException(
+                    "Nested DAG on the same platform executor: use a separate or virtual-thread executor and dagTimeout");
+        }
+    }
+
     private ExecutorService asyncExecutor;
     private ExecutorService calcExecutor;
     private ExecutorService syncExecutor;
@@ -66,6 +86,16 @@ public class DagFlowExecutor implements AutoCloseable {
     public static DagFlowExecutor custom(DagFlowExecutorConfig config) {
         return new DagFlowExecutor(config.getAsyncExecutor(), config.getCalcExecutor(),
                 config.getSyncExecutor(), null, new ArrayList<>());
+    }
+
+    /** Transfer ownership of configured pools, so closing this instance also closes them. */
+    public static DagFlowExecutor owned(DagFlowExecutorConfig config) {
+        java.util.Objects.requireNonNull(config, "config");
+        List<ExecutorService> pools = new ArrayList<>();
+        for (ExecutorService pool : new ExecutorService[]{config.getAsyncExecutor(), config.getCalcExecutor(), config.getSyncExecutor()}) {
+            if (pool != null && !pools.contains(pool)) pools.add(pool);
+        }
+        return new DagFlowExecutor(config.getAsyncExecutor(), config.getCalcExecutor(), config.getSyncExecutor(), null, pools);
     }
 
     private static ExecutorService createDefaultAsyncExecutor() {

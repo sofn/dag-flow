@@ -34,7 +34,8 @@ public class ThreadLocalContextPropagator<T> implements ContextPropagator {
         return () -> {
             T previous = holder.get();
             try {
-                install((T) capturedContext);
+                T captured = (T) capturedContext;
+                install(copier != null && captured != null ? copier.apply(captured) : captured);
                 task.run();
             } finally {
                 install(previous);

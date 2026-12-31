@@ -1,6 +1,13 @@
 package com.lesofn.dagflow;
 
 import com.lesofn.dagflow.api.DagFlowCommand;
+import com.lesofn.dagflow.api.CompletionStageCommand;
+import com.lesofn.dagflow.api.NodeRef;
+import com.lesofn.dagflow.api.RetryBackoff;
+import com.lesofn.dagflow.model.DagGraph;
+import com.lesofn.dagflow.model.DagNodeCheck;
+import com.lesofn.dagflow.exception.DagFlowCycleException;
+import com.lesofn.dagflow.replay.DagFlowReplaySink;
 import com.lesofn.dagflow.api.context.DagFlowContext;
 import com.lesofn.dagflow.api.function.ConsumerCommand;
 import com.lesofn.dagflow.api.function.FunctionCommand;
@@ -59,6 +66,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * Whether replay recording is enabled
      */
     protected boolean replayEnabled;
+    private DagFlowReplaySink replaySink;
 
     /**
      * DAG-level timeout for the entire execution
@@ -179,6 +187,34 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return this;
     }
 
+    /** Register a typed command and validate its served result against the reference type. */
+    public <R> JobBuilder<C> node(NodeRef<R> reference, DagFlowCommand<C, R> command) {
+        node(reference.name(), command);
+        currentNode.setResultType(reference.type());
+        return this;
+    }
+
+    /** Typed function registration; incompatible function results fail at compile time. */
+    public <R> JobBuilder<C> node(NodeRef<R> reference, Function<C, R> function) {
+        node(reference.name(), function);
+        currentNode.setResultType(reference.type());
+        return this;
+    }
+
+    /** Invoke a nonblocking client and make its completed value available to dependent nodes. */
+    public <R> JobBuilder<C> stageNode(String name, Function<C, ? extends java.util.concurrent.CompletionStage<R>> function) {
+        java.util.Objects.requireNonNull(function, "function");
+        return node(name, new CompletionStageCommand<C, R>() {
+            @Override public java.util.concurrent.CompletionStage<R> runAsync(C context) { return function.apply(context); }
+        });
+    }
+
+    public <R> JobBuilder<C> stageNode(NodeRef<R> reference, Function<C, ? extends java.util.concurrent.CompletionStage<R>> function) {
+        stageNode(reference.name(), function);
+        currentNode.setResultType(reference.type());
+        return this;
+    }
+
     // ======================== Dependency declaration ========================
 
     @SafeVarargs
@@ -189,6 +225,23 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         //解析Builder中定义的依赖
         this.currentNode.addDepends(Arrays.stream(depends).map(nodeFactory::findOrCreateByClass).collect(Collectors.toList()));
         return this;
+    }
+
+    public JobBuilder<C> depend(NodeRef<?>... references) {
+        verifyReferences(references);
+        return depend(Arrays.stream(references).map(NodeRef::name).toArray(String[]::new));
+    }
+
+    public JobBuilder<C> dependOptional(NodeRef<?>... references) {
+        verifyReferences(references);
+        return dependOptional(Arrays.stream(references).map(NodeRef::name).toArray(String[]::new));
+    }
+
+    private void verifyReferences(NodeRef<?>[] references) {
+        for (NodeRef<?> reference : references) {
+            DagNode<C, ?> node = nodeFactory.getByNodeName(reference.name());
+            if (node.getResultType() != reference.type()) throw new DagFlowBuildException("Mismatched typed reference: " + reference.name());
+        }
     }
 
     public JobBuilder<C> depend(String... depends) {
@@ -357,6 +410,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         if (maxRetries < 0 || delay == null || delay.isNegative()) throw new IllegalArgumentException("Invalid retry policy");
         this.currentNode.setMaxRetries(maxRetries);
         this.currentNode.setRetryDelay(delay);
+        this.currentNode.setRetryBackoff(null);
         return this;
     }
 
@@ -365,6 +419,18 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         retry(maxRetries, delay);
         this.currentNode.setRetryWhen(java.util.Objects.requireNonNull(retryWhen));
         this.currentNode.setExponentialBackoff(exponentialBackoff);
+        return this;
+    }
+
+    /** Bounded, optionally jittered retry policy. */
+    public JobBuilder<C> retry(int count, RetryBackoff backoff) {
+        return retry(count, backoff, failure -> true);
+    }
+
+    public JobBuilder<C> retry(int count, RetryBackoff backoff, Predicate<Throwable> predicate) {
+        java.util.Objects.requireNonNull(backoff, "backoff");
+        retry(count, backoff.initialDelay(), predicate, false);
+        currentNode.setRetryBackoff(backoff);
         return this;
     }
 
@@ -427,6 +493,12 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
      * Enable replay recording. After execution, call {@code runner.getReplayRecord()}
      * to access timing data and render Gantt charts / timelines.
      */
+    /** Enable recording and automatically store completed runs, including failed and cancelled runs. */
+    public JobBuilder<C> replaySink(DagFlowReplaySink sink) {
+        this.replaySink = java.util.Objects.requireNonNull(sink, "sink");
+        return enableReplay();
+    }
+
     public JobBuilder<C> enableReplay() {
         this.replayEnabled = true;
         return this;
@@ -442,23 +514,7 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return this;
     }
 
-    /**
-     * Set a DAG-level error handler. When a node fails or the DAG times out,
-     * the handler is called with the context and root cause.
-     * Returning {@link com.lesofn.dagflow.error.ErrorDecision#IGNORE} will
-     * suppress the exception and return the runner with partial results.
-     *
-     * @param errorHandler the error handler
-     */
-    /**
-     * Set a propagator for thread-bound context (such as SLF4J MDC or custom ThreadLocals).
-     * Use {@link com.lesofn.dagflow.context.ContextPropagator#mdc()} for MDC or compose
-     * multiple propagators with {@link com.lesofn.dagflow.context.ContextPropagator#combine}.
-     */
-    /**
-     * Register a listener observing node start, retry, fallback and end events.
-     * May be called multiple times to attach several listeners (e.g. metrics and logging).
-     */
+    /** Register a listener for node start, retry, fallback and end events. */
     public JobBuilder<C> listener(DagFlowListener listener) {
         this.listeners.add(java.util.Objects.requireNonNull(listener, "listener"));
         return this;
@@ -472,23 +528,64 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return this;
     }
 
+    /** Capture caller context once per run and restore each worker after user work. */
     public JobBuilder<C> contextPropagator(ContextPropagator contextPropagator) {
         this.contextPropagator = java.util.Objects.requireNonNull(contextPropagator, "contextPropagator");
         return this;
     }
 
+    /** Handle the DAG root failure; IGNORE serves partial results. */
     public JobBuilder<C> onError(DagFlowErrorHandler<C> errorHandler) {
         this.errorHandler = errorHandler;
         return this;
     }
 
+    /** Validate definitions without starting user commands or creating executor threads. */
+    public JobBuilder<C> validate() {
+        Collection<DagNode<C, ?>> nodes = nodeFactory.getNodes();
+        java.util.Set<DagNode<C, ?>> registered = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        registered.addAll(nodes);
+        for (DagNode<C, ?> node : nodes) {
+            if (node.getName() == null || node.getName().isBlank() || node.getInstance() == null) {
+                throw new DagFlowBuildException("Node needs a name and command");
+            }
+            for (DagNode<C, ?> dependency : node.getDepends()) {
+                if (!registered.contains(dependency)) throw new DagFlowBuildException("Unregistered dependency for " + node.getName());
+            }
+            if (node.getMaxConcurrency() > 0 && !(node.getInstance() instanceof com.lesofn.dagflow.api.BatchCommand)) {
+                throw new DagFlowBuildException("maxConcurrency requires a BatchCommand: " + node.getName());
+            }
+            validateTimeout(node.getTimeout() != null ? node.getTimeout() : node.getInstance().timeout());
+            validateTimeout(node.getAttemptTimeout() != null ? node.getAttemptTimeout() : node.getInstance().attemptTimeout());
+        }
+        validateTimeout(dagTimeout);
+        if (DagNodeCheck.hasCycle(nodes)) throw new DagFlowCycleException("Cycle detected in DAG nodes");
+        return this;
+    }
+
+    private static void validateTimeout(Duration timeout) {
+        if (timeout != null && (timeout.isZero() || timeout.isNegative())) throw new IllegalArgumentException("Timeout must be positive");
+    }
+
+    public DagGraph describe() {
+        validate();
+        return new DagGraph(nodeFactory.getNodes().stream().map(node -> new DagGraph.Node(node.getName(), node.getCommandType(),
+                node.getDepends().stream().map(DagNode::getName).toList(),
+                node.getDepends().stream().filter(node::isOptionalDepend).map(DagNode::getName).toList())).toList());
+    }
+
+    public String toMermaid() { return describe().toMermaid(); }
+
     public JobRunner<C> run(C context) throws ExecutionException, InterruptedException {
+        validate();
         JobRunner<C> runner = new JobRunner<>();
         runner.setErrorHandler(this.errorHandler);
         runner.setFailFast(this.failFast);
         runner.setContextPropagator(this.contextPropagator);
         runner.setListeners(this.listeners);
+        runner.setReplaySink(this.replaySink);
         DagFlowExecutor executor = this.dagFlowExecutor;
+        if (executor != null) executor.checkNestedRun();
         // 创建运行时快照：每次 run 使用独立的 DagNode 实例，避免多线程复用 builder 时共享 future/started 状态
         Collection<DagNode<C, ?>> snapshot = nodeFactory.snapshotNodes();
         snapshot.forEach(node -> {

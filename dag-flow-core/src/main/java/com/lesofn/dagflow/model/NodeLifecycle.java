@@ -1,146 +1,126 @@
 package com.lesofn.dagflow.model;
 
-/**
- * Single atomic lifecycle state machine for one node execution.
- * <p>
- * Replaces the scattered flags (started, stopping, completing, fallbackStarted,
- * skipped, recorded, timeoutFailure) that previously decided a node's terminal
- * state. Every transition is an atomic check-and-update under this monitor.
- */
+import java.util.concurrent.atomic.AtomicReference;
+
+/** One immutable, atomically published state for the lifecycle and outcome of a node. */
 final class NodeLifecycle {
-
-    enum Phase {
-        INIT, RUNNING, FALLBACK, TERMINAL
+    private enum Phase {
+        WAITING, RUNNING, COMPLETING, FALLBACK, REJECTION_FALLBACK, TIMEOUT_FALLBACK,
+        STOPPED, SKIPPED, RECORDED
     }
 
-    private Phase phase = Phase.INIT;
-    private volatile NodeState state = NodeState.WAITING;
-    private volatile boolean stopping;
-    private boolean completionClaimed;
-    private boolean fallbackClaimed;
-    private boolean fallbackCompleted;
-    private boolean recorded;
-    private Throwable timeoutFailure;
-    private Throwable fallbackCause;
-
-    NodeState state() {
-        return state;
-    }
-
-    boolean isStopping() {
-        return stopping;
-    }
-
-    synchronized Throwable timeoutFailure() {
-        return timeoutFailure;
-    }
-
-    synchronized Throwable fallbackCause() {
-        return fallbackCause;
-    }
-
-    /** Claim the INIT -> RUNNING transition. Only one starter wins. */
-    synchronized boolean begin() {
-        if (phase != Phase.INIT || stopping) {
-            return false;
+    private record Outcome(Phase phase, NodeState state, boolean degraded,
+                           Throwable timeoutFailure, Throwable fallbackCause) {
+        Outcome phase(Phase next) { return new Outcome(next, state, degraded, timeoutFailure, fallbackCause); }
+        boolean fallback() {
+            return phase == Phase.FALLBACK || phase == Phase.REJECTION_FALLBACK || phase == Phase.TIMEOUT_FALLBACK;
         }
-        phase = Phase.RUNNING;
-        state = NodeState.RUNNING;
-        return true;
+        boolean stopping() {
+            return phase == Phase.STOPPED || phase == Phase.COMPLETING || phase == Phase.SKIPPED || phase == Phase.REJECTION_FALLBACK
+                    || phase == Phase.TIMEOUT_FALLBACK || phase == Phase.RECORDED;
+        }
     }
 
-    /** Mark the node skipped by its execution condition. */
-    synchronized void markSkipped() {
-        if (phase == Phase.TERMINAL || stopping) {
-            return;
-        }
-        phase = Phase.TERMINAL;
-        state = NodeState.SKIPPED;
+    private final AtomicReference<Outcome> outcome = new AtomicReference<>(
+            new Outcome(Phase.WAITING, NodeState.WAITING, false, null, null));
+
+    boolean isRecorded() { return outcome.get().phase() == Phase.RECORDED; }
+
+    NodeState state() { return outcome.get().state(); }
+    boolean isStopping() { return outcome.get().stopping(); }
+    Throwable timeoutFailure() { return outcome.get().timeoutFailure(); }
+    Throwable fallbackCause() { return outcome.get().fallbackCause(); }
+    boolean isFallbackCompleted() { return outcome.get().degraded(); }
+
+    boolean begin() {
+        Outcome current = outcome.get();
+        return current.phase() == Phase.WAITING && outcome.compareAndSet(current,
+                new Outcome(Phase.RUNNING, NodeState.RUNNING, false, null, null));
     }
 
-    /** Claim normal completion so a concurrent timeout cannot start a fallback. */
-    synchronized boolean claimCompletion() {
-        if (stopping || completionClaimed || fallbackClaimed || phase == Phase.TERMINAL) {
-            return false;
+    void markSkipped() {
+        while (true) {
+            Outcome current = outcome.get();
+            if (current.phase() != Phase.RUNNING) return;
+            if (outcome.compareAndSet(current, new Outcome(Phase.SKIPPED, NodeState.SKIPPED, false, null, null))) return;
         }
-        completionClaimed = true;
-        return true;
     }
 
-    /**
-     * Claim a node-level timeout. If {@code hasFallback} is true, the caller must
-     * run the fallback next; otherwise the caller completes the future exceptionally.
-     */
-    synchronized boolean claimTimeout(boolean hasFallback, Throwable failure) {
-        if (stopping || completionClaimed || fallbackClaimed || phase == Phase.TERMINAL || recorded) {
-            return false;
+    boolean claimCompletion() {
+        while (true) {
+            Outcome current = outcome.get();
+            if (current.phase() != Phase.RUNNING && current.phase() != Phase.WAITING) return false;
+            if (outcome.compareAndSet(current, current.phase(Phase.COMPLETING))) return true;
         }
-        stopping = true;
-        timeoutFailure = failure;
-        state = NodeState.TIMEOUT;
-        phase = hasFallback ? Phase.FALLBACK : Phase.TERMINAL;
-        if (hasFallback) {
-            fallbackClaimed = true;
-            fallbackCause = failure;
-        }
-        return true;
     }
 
-    /** Claim the single fallback for a business failure, batch failure or executor rejection. */
-    synchronized boolean claimFailureFallback(boolean markStopping, Throwable cause) {
-        if (stopping || fallbackClaimed || completionClaimed || phase == Phase.TERMINAL) {
-            return false;
+    boolean claimTimeout(boolean hasFallback, Throwable failure) {
+        while (true) {
+            Outcome current = outcome.get();
+            if (current.phase() != Phase.RUNNING) return false;
+            Outcome next = new Outcome(hasFallback ? Phase.TIMEOUT_FALLBACK : Phase.STOPPED,
+                    NodeState.TIMEOUT, false, failure, hasFallback ? failure : null);
+            if (outcome.compareAndSet(current, next)) return true;
         }
-        fallbackClaimed = true;
-        fallbackCause = cause;
-        phase = Phase.FALLBACK;
-        if (markStopping) {
-            stopping = true;
-        }
-        return true;
     }
 
-    synchronized void markFallbackCompleted() {
-        fallbackCompleted = true;
-    }
-
-    synchronized boolean isFallbackCompleted() {
-        return fallbackCompleted;
-    }
-
-    synchronized void requestStop() {
-        stopping = true;
-    }
-
-    /**
-     * Record the terminal outcome once. Returns the published state, or null when
-     * terminal recording already ran.
-     */
-    synchronized NodeState markRecorded(Throwable error, boolean futureCancelled) {
-        if (recorded) {
-            return null;
+    boolean claimFailureFallback(boolean markStopping, Throwable cause) {
+        while (true) {
+            Outcome current = outcome.get();
+            if (current.phase() != Phase.RUNNING) return false;
+            Outcome next = new Outcome(markStopping ? Phase.REJECTION_FALLBACK : Phase.FALLBACK,
+                    current.state(), false, null, cause);
+            if (outcome.compareAndSet(current, next)) return true;
         }
-        recorded = true;
-        phase = Phase.TERMINAL;
-        if (state != NodeState.SKIPPED && state != NodeState.TIMEOUT) {
-            boolean cancelled = futureCancelled || isCancellation(error);
-            state = cancelled ? NodeState.CANCELLED : error == null ? NodeState.SUCCESS : NodeState.FAILED;
+    }
+
+    /** A fallback can publish only if cancellation has not taken ownership of its result. */
+    boolean claimFallbackCompletion(boolean success) {
+        while (true) {
+            Outcome current = outcome.get();
+            if (!current.fallback()) return false;
+            Outcome next = new Outcome(Phase.COMPLETING, current.state(), success,
+                    current.timeoutFailure(), current.fallbackCause());
+            if (outcome.compareAndSet(current, next)) return true;
         }
-        return state;
+    }
+
+    /** Stop work while retaining an authorized timeout/rejection fallback. */
+    void stopWork() {
+        while (true) {
+            Outcome current = outcome.get();
+            if (current.stopping() || current.phase() == Phase.COMPLETING || current.phase() == Phase.SKIPPED) return;
+            if (outcome.compareAndSet(current, current.phase(Phase.STOPPED))) return;
+        }
+    }
+
+    /** Explicit DAG cancellation also stops an already-running fallback. */
+    boolean requestCancel() {
+        while (true) {
+            Outcome current = outcome.get();
+            if (current.phase() == Phase.RECORDED || current.phase() == Phase.COMPLETING || current.phase() == Phase.SKIPPED) return false;
+            if (outcome.compareAndSet(current, current.phase(Phase.STOPPED))) return true;
+        }
+    }
+
+    NodeState markRecorded(Throwable error, boolean futureCancelled) {
+        while (true) {
+            Outcome current = outcome.get();
+            if (current.phase() == Phase.RECORDED) return null;
+            NodeState state = current.state();
+            if (state != NodeState.TIMEOUT && state != NodeState.SKIPPED) {
+                state = futureCancelled || isCancellation(error) ? NodeState.CANCELLED
+                        : error == null ? NodeState.SUCCESS : NodeState.FAILED;
+            }
+            Outcome next = new Outcome(Phase.RECORDED, state, current.degraded(),
+                    current.timeoutFailure(), current.fallbackCause());
+            if (outcome.compareAndSet(current, next)) return state;
+        }
     }
 
     private static boolean isCancellation(Throwable error) {
         Throwable cause = error;
-        while (cause != null) {
-            if (cause instanceof java.util.concurrent.CancellationException) {
-                return true;
-            }
-            Throwable next = cause.getCause();
-            if (next == cause || !(cause instanceof java.util.concurrent.CompletionException)) {
-                return false;
-            }
-            cause = next;
-        }
-        return false;
+        while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) cause = cause.getCause();
+        return cause instanceof java.util.concurrent.CancellationException;
     }
 }

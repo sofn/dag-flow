@@ -174,8 +174,9 @@ class ContextPropagationSpec extends Specification {
                     "${ThreadHolder.TENANT.get()}|${MDC.get('traceId')}"
                 } as Function)
                 .node('b', { Ctx c ->
+                    assert ThreadHolder.MUTABLE_LIST.get() == ['base']
                     [ThreadHolder.TENANT.get(), MDC.get('traceId')]
-                } as Function)
+                } as Function).depend('a')
                 .run(new Ctx())
 
         then:

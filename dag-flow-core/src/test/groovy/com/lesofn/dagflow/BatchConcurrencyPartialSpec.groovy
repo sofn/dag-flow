@@ -241,6 +241,35 @@ class BatchConcurrencyPartialSpec extends Specification {
         builder.close()
     }
 
+    def 'batch item slots remain occupied across delayed retries'() {
+        given:
+        def outstanding = new AtomicInteger()
+        def peak = new AtomicInteger()
+        def attempts = new java.util.concurrent.ConcurrentHashMap<Integer, AtomicInteger>()
+        def batch = new BatchCommand<Ctx, Integer, String>() {
+            Set<Integer> batchParam(Ctx c) { (1..20) as LinkedHashSet }
+            String run(Ctx c, Integer item) {
+                int attempt = attempts.computeIfAbsent(item) { new AtomicInteger() }.incrementAndGet()
+                if (attempt == 1) {
+                    peak.accumulateAndGet(outstanding.incrementAndGet(), Math::max)
+                    throw new IllegalStateException('retry')
+                }
+                outstanding.decrementAndGet()
+                'ok'
+            }
+        }
+        def builder = new JobBuilder<Ctx>().useVirtualThreads().node('batch', batch)
+                .maxConcurrency(2).retry(1, Duration.ofMillis(10))
+
+        expect:
+        builder.run(new Ctx()).getResult('batch').size() == 20
+        peak.get() <= 2
+        outstanding.get() == 0
+
+        cleanup:
+        builder.close()
+    }
+
     def 'invalid maxConcurrency arguments are rejected'() {
         when:
         new JobBuilder<Ctx>().maxConcurrency(5)
