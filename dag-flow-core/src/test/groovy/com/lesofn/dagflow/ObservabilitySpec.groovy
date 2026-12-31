@@ -313,6 +313,40 @@ class ObservabilitySpec extends Specification {
         builder.close()
     }
 
+    def 'external cancellation END listeners receive the captured caller context and restore the canceller'() {
+        given:
+        def tenant = new ThreadLocal<String>()
+        tenant.set('request-tenant')
+        def observed = new java.util.concurrent.atomic.AtomicReference<String>()
+        def builder = new JobBuilder<Ctx>().contextPropagator(com.lesofn.dagflow.context.ContextPropagator.of(tenant))
+                .listener({ e -> if (e.type == DagFlowEvent.Type.END) observed.set(tenant.get()) })
+                .stageNode('remote', { Ctx c -> new java.util.concurrent.CompletableFuture<String>() } as Function)
+        def entered = new java.util.concurrent.CountDownLatch(1)
+        builder.listener({ e -> if (e.type == DagFlowEvent.Type.START) entered.countDown() })
+        def context = new Ctx()
+        def canceller = Executors.newSingleThreadExecutor()
+        def cancellation = canceller.submit({ ->
+            tenant.set('canceller-tenant')
+            assert entered.await(3, TimeUnit.SECONDS)
+            context.cancel()
+            tenant.get()
+        } as java.util.concurrent.Callable)
+
+        when:
+        builder.run(context)
+
+        then:
+        thrown(java.util.concurrent.ExecutionException)
+        observed.get() == 'request-tenant'
+        cancellation.get(3, TimeUnit.SECONDS) == 'canceller-tenant'
+        tenant.get() == 'request-tenant'
+
+        cleanup:
+        tenant.remove()
+        builder.close()
+        canceller.shutdownNow()
+    }
+
     def 'parallel nodes emit exactly one START and one END each without mixing node names'() {
         given:
         def queue = new ConcurrentLinkedQueue<DagFlowEvent>()

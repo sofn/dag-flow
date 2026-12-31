@@ -705,7 +705,7 @@ ContextPropagator combined = ContextPropagator.combine(      // 组合 MDC 与�
 | `FALLBACK` | 已认领 fallback（重试耗尽、超时、批量失败或线程池拒绝） | `error`（原因，超时为 `TimeoutException`）、`attempt`（已执行尝试数） |
 | `END` | 节点到达终态（`run()` 返回前保证已发布） | `state`（`NodeState`）、`degraded`、`attempt`、`retryCount`、`durationMs`、`error` |
 
-- 监听器抛出的异常会被捕获记录，不影响 DAG 和其他监听器。指标统计、日志与告警都可直接基于这一个接口实现。
+- 监听回调使用捕获的调用方上下文，外部线程取消时的 END 事件也会传递上下文。监听器抛出的异常会被捕获记录，不影响 DAG 和其他监听器。指标统计、日志与告警都可直接基于这一个接口实现。
 - **回放**：`NodeReplayRecord` 新增 `getAttemptCount()`、`getRetryCount()`、`isDegraded()`。fallback 成功的节点 `degraded=true` 且甘特图标记 `DEGRADED`；节点超时后 fallback 成功仍保留 `state = TIMEOUT` 且 `degraded = true`。
 - **OpenTelemetry**：节点 Span 增加 `dagflow.attempt.count`、`dagflow.retry.count`、`dagflow.degraded` 属性以及 `dagflow.retry`、`dagflow.fallback` 事件（fallback 原因同时记录 exception 事件），使降级流量可以被监控检索出来。
 

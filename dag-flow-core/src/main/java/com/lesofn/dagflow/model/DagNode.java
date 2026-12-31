@@ -294,7 +294,11 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
                 if (event == null) { notifyingThread = null; return; }
             }
             for (DagFlowListener listener : listeners) {
-                try { listener.onEvent(event); }
+                try {
+                    Context eventContext = parentTraceContext != null ? parentTraceContext : Context.current();
+                    if (activeSpan != null) eventContext = eventContext.with(activeSpan);
+                    wrapContext(eventContext.wrap(() -> listener.onEvent(event))).run();
+                }
                 catch (Throwable failure) {
                     log.warn("DagFlow listener {} threw on {} event for node [{}]", listener.getClass().getName(), event.getType(), name, failure);
                 }
