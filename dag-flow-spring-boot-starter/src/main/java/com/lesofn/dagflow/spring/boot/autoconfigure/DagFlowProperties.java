@@ -30,6 +30,42 @@ public class DagFlowProperties {
      */
     private int replayCacheSize = 100;
 
+    private boolean replayAutoSave = true;
+    private boolean contextPropagationEnabled;
+    private final Executor executor = new Executor();
+
+    public boolean isReplayAutoSave() { return replayAutoSave; }
+    public void setReplayAutoSave(boolean value) { replayAutoSave = value; }
+    public boolean isContextPropagationEnabled() { return contextPropagationEnabled; }
+    public void setContextPropagationEnabled(boolean value) { contextPropagationEnabled = value; }
+    public Executor getExecutor() { return executor; }
+
+    public static class Executor {
+        private boolean virtualThreads;
+        private int asyncThreads = Runtime.getRuntime().availableProcessors() * 8;
+        private int calcThreads = Runtime.getRuntime().availableProcessors() + 1;
+        private int syncThreads = Math.max(2, Runtime.getRuntime().availableProcessors());
+        private int queueCapacity;
+
+        public boolean isVirtualThreads() { return virtualThreads; }
+        public void setVirtualThreads(boolean value) { virtualThreads = value; }
+        public int getAsyncThreads() { return asyncThreads; }
+        public void setAsyncThreads(int value) { asyncThreads = positive(value); }
+        public int getCalcThreads() { return calcThreads; }
+        public void setCalcThreads(int value) { calcThreads = positive(value); }
+        public int getSyncThreads() { return syncThreads; }
+        public void setSyncThreads(int value) { syncThreads = positive(value); }
+        public int getQueueCapacity() { return queueCapacity; }
+        public void setQueueCapacity(int value) {
+            if (value < 0) throw new IllegalArgumentException("queueCapacity must be nonnegative");
+            queueCapacity = value;
+        }
+        private static int positive(int value) {
+            if (value < 1) throw new IllegalArgumentException("thread count must be positive");
+            return value;
+        }
+    }
+
     public boolean isEnabled() {
         return enabled;
     }
