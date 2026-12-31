@@ -7,6 +7,7 @@ import com.lesofn.dagflow.api.context.DagFlowContext;
 import com.lesofn.dagflow.context.ContextPropagator;
 import com.lesofn.dagflow.error.DagFlowErrorHandler;
 import com.lesofn.dagflow.error.ErrorDecision;
+import com.lesofn.dagflow.executor.DagFlowExecutor;
 import com.lesofn.dagflow.exception.DagFlowCycleException;
 import com.lesofn.dagflow.exception.DagFlowRunException;
 import com.lesofn.dagflow.listener.DagFlowListener;
@@ -211,7 +212,7 @@ public class JobRunner<C extends DagFlowContext> {
                 // JVM-wide deadline threads must never run cancellation listeners.
                 allFuture.whenCompleteAsync((v, e) -> {
                     if (e instanceof java.util.concurrent.TimeoutException) nodes.forEach(DagNode::cancel);
-                }, Thread::startVirtualThread);
+                }, DagFlowExecutor::runControl);
             }
 
             //Phase 2: 启动所有无依赖的根节点

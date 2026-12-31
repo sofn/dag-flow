@@ -344,4 +344,101 @@ class ExecutionIsolationSpec extends Specification {
         where:
         fallback << [false, true]
     }
+
+    def 'busy virtual thread carriers do not delay platform-pool #kind'() {
+        given:
+        def stop = new AtomicBoolean()
+        int carriers = Runtime.runtime.availableProcessors()
+        def busy = new CountDownLatch(carriers)
+        def worker = Executors.newSingleThreadExecutor()
+        def attempts = new AtomicInteger()
+        def builder = new JobBuilder<Ctx>()
+        if (kind == 'node timeout') {
+            builder.node('x', { Ctx c -> Thread.sleep(10_000); 1 } as Function).timeout(Duration.ofMillis(100))
+        } else if (kind == 'DAG timeout') {
+            builder.node('x', { Ctx c -> Thread.sleep(10_000); 1 } as Function).dagTimeout(Duration.ofMillis(100))
+        } else if (kind == 'retry') {
+            builder.node('x', { Ctx c ->
+                if (attempts.incrementAndGet() == 1) throw new IllegalStateException('retry me')
+                1
+            } as Function).retry(1, Duration.ofMillis(10))
+        } else {
+            builder.node('x', { Ctx c -> 1 } as Function).attemptTimeout(Duration.ofSeconds(5))
+        }
+        def hogs = (1..carriers).collect { Thread.startVirtualThread(new CarrierHog(stop, busy)) }
+        assert busy.await(5, TimeUnit.SECONDS)
+        def running = worker.submit({ ->
+            try { builder.run(new Ctx()).getResult('x') }
+            catch (ExecutionException failure) { failure.cause.class.simpleName }
+        } as Callable)
+
+        expect:
+        running.get(2, TimeUnit.SECONDS) == expected
+
+        cleanup:
+        stop.set(true)
+        hogs?.each { it.join(2000) }
+        running?.cancel(true)
+        builder.close()
+        worker.shutdownNow()
+
+        where:
+        kind                 | expected
+        'node timeout'       | 'TimeoutException'
+        'DAG timeout'        | 'TimeoutException'
+        'retry'              | 1
+        'successful attempt' | 1
+    }
+
+    def 'attempt watchdog interrupts platform work even while virtual carriers are busy'() {
+        given:
+        def stop = new AtomicBoolean()
+        int carriers = Runtime.runtime.availableProcessors()
+        def busy = new CountDownLatch(carriers)
+        def started = new CountDownLatch(1)
+        def interrupted = new CountDownLatch(1)
+        def builder = new JobBuilder<Ctx>().node('x', { Ctx c ->
+            started.countDown()
+            try { Thread.sleep(10_000); 1 }
+            catch (InterruptedException cancelled) { interrupted.countDown(); throw cancelled }
+        } as Function).attemptTimeout(Duration.ofMillis(100))
+        def worker = Executors.newSingleThreadExecutor()
+        def hogs = (1..carriers).collect { Thread.startVirtualThread(new CarrierHog(stop, busy)) }
+        assert busy.await(5, TimeUnit.SECONDS)
+        def running = worker.submit({ -> builder.run(new Ctx()) } as Callable)
+        assert started.await(2, TimeUnit.SECONDS)
+
+        expect:
+        interrupted.await(2, TimeUnit.SECONDS)
+
+        when:
+        stop.set(true)
+        hogs.each { it.join(2000) }
+        running.get(2, TimeUnit.SECONDS)
+
+        then:
+        def failure = thrown(ExecutionException)
+        failure.cause instanceof ExecutionException
+        failure.cause.cause instanceof TimeoutException
+
+        cleanup:
+        stop.set(true)
+        hogs?.each { it.join(2000) }
+        running?.cancel(true)
+        builder.close()
+        worker.shutdownNow()
+    }
+
+    static class CarrierHog implements Runnable {
+        final AtomicBoolean stop
+        final CountDownLatch busy
+
+        CarrierHog(AtomicBoolean stop, CountDownLatch busy) { this.stop = stop; this.busy = busy }
+
+        void run() {
+            busy.countDown()
+            long deadline = System.nanoTime() + 8_000_000_000L
+            while (!stop.get() && System.nanoTime() < deadline) Thread.onSpinWait()
+        }
+    }
 }

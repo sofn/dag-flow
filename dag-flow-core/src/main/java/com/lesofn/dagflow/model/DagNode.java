@@ -424,7 +424,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
                 }
             });
             // The shared scheduler only triggers work; cancellation and listeners run off its thread.
-            java.util.concurrent.Future<?> timeoutTask = getScheduler().schedule(() -> Thread.startVirtualThread(onTimeout),
+            java.util.concurrent.Future<?> timeoutTask = getScheduler().schedule(() -> DagFlowExecutor.runControl(onTimeout),
                     durationNanos(effectiveTimeout), TimeUnit.NANOSECONDS);
             scheduledTasks.add(timeoutTask);
             if (getFuture().isDone() || lifecycle.isStopping()) timeoutTask.cancel(false);
@@ -687,7 +687,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         }
     }
 
-    /** Client callbacks and watchdogs dispatch continuations off event loops and scheduler threads. */
+    /** Successful blocking attempts stay on their worker; client callbacks and failures dispatch off event loops. */
     private <R> void observeAttempt(CompletableFuture<R> outcome, CompletableFuture<R> future, Supplier<R> supplier,
                                     Span span, C context, boolean allowFallback, int attempt, Duration timeout,
                                     Runnable cancelAttempt) {
@@ -708,6 +708,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
             })));
             tasks.add(continuation);
             if (lifecycle.isStopping() || future.isDone()) continuation.stop();
+            else if (error == null && !(instance instanceof CompletionStageCommand)) continuation.run();
             else {
                 try { Thread.startVirtualThread(continuation); }
                 catch (Throwable failure) { completeFailure(future, failure); }
@@ -716,7 +717,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         if (timeout != null) {
             try {
                 if (timeout.isZero() || timeout.isNegative()) throw new IllegalArgumentException("attemptTimeout must be positive");
-                java.util.concurrent.Future<?> watchdog = getScheduler().schedule(() -> Thread.startVirtualThread(() -> outcome.completeExceptionally(
+                java.util.concurrent.Future<?> watchdog = getScheduler().schedule(() -> DagFlowExecutor.runControl(() -> outcome.completeExceptionally(
                         new TimeoutException("Attempt " + (attempt + 1) + " timed out for node: " + name))),
                         durationNanos(timeout), TimeUnit.NANOSECONDS);
                 timer.set(watchdog);
@@ -769,7 +770,7 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
                     handleRejection(context, retryContext, rejected, future, allowFallback);
                 }
             });
-            java.util.concurrent.Future<?> retryTask = getScheduler().schedule(() -> Thread.startVirtualThread(next), delayMillis, TimeUnit.MILLISECONDS);
+            java.util.concurrent.Future<?> retryTask = getScheduler().schedule(() -> DagFlowExecutor.runControl(next), delayMillis, TimeUnit.MILLISECONDS);
             scheduledTasks.add(retryTask);
             if (lifecycle.isStopping() || getFuture().isDone()) retryTask.cancel(false);
             return;

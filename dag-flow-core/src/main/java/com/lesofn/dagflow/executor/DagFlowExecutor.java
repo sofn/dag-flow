@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Per-DAG executor configuration.
@@ -21,6 +22,17 @@ public class DagFlowExecutor implements AutoCloseable {
 
     private record ExecutionScope(DagFlowExecutor executor, boolean deadlineBounded) {}
     private static final ThreadLocal<ExecutionScope> CURRENT = new ThreadLocal<>();
+
+    // Control work must not compete with user work for virtual-thread carriers or scheduler threads.
+    private static final ExecutorService CONTROL = Executors.newCachedThreadPool(
+            Thread.ofPlatform().daemon(true).inheritInheritableThreadLocals(false).name("dagflow_control-", 0).factory());
+
+    /** Dispatch timeout, retry and cancellation triggers to shared daemon platform workers. */
+    public static void runControl(Runnable trigger) {
+        CONTROL.execute(trigger);
+    }
+
+    private final AtomicBoolean nestedWarningLogged = new AtomicBoolean();
 
     /** Preserve the current executor and enclosing deadline while executing node work. */
     public Runnable contextualize(Runnable work) {
@@ -51,7 +63,9 @@ public class DagFlowExecutor implements AutoCloseable {
                 throw new com.lesofn.dagflow.exception.DagFlowBuildException(
                         "Nested DAG on the same platform executor requires dagTimeout on the inner or outer run");
             }
-            log.warn("Nested DAG shares a platform executor; its inner or enclosing DAG deadline bounds pool starvation");
+            if (nestedWarningLogged.compareAndSet(false, true)) {
+                log.warn("Nested DAG shares a platform executor; its inner or enclosing DAG deadline bounds pool starvation");
+            }
         }
         return inherited;
     }
