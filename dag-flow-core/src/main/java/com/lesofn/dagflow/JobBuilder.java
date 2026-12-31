@@ -319,6 +319,23 @@ public class JobBuilder<C extends DagFlowContext> implements AutoCloseable {
         return this;
     }
 
+    /**
+     * Limit the number of concurrent in-flight items for the current BatchCommand node.
+     * Prevents large batches on virtual threads or unbounded pools from overwhelming downstream services.
+     *
+     * @param maxConcurrency maximum concurrent items, must be >= 1
+     */
+    public JobBuilder<C> maxConcurrency(int maxConcurrency) {
+        if (this.currentNode == null) {
+            throw new DagFlowBuildException("please add node");
+        }
+        if (maxConcurrency < 1) {
+            throw new IllegalArgumentException("maxConcurrency must be >= 1");
+        }
+        this.currentNode.setMaxConcurrency(maxConcurrency);
+        return this;
+    }
+
     /** Stop remaining nodes as soon as any node fails; default is to wait for all nodes. */
     public JobBuilder<C> failFast(boolean enabled) {
         this.failFast = enabled;

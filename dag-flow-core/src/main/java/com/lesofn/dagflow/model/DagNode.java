@@ -94,6 +94,9 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
      */
     private long timeoutMillis;
 
+    /** Max concurrent batch items for a BatchCommand (0 = unlimited). */
+    private int maxConcurrency;
+
     /**
      * OTel 父上下文，由 JobRunner 在 run 时设置
      */
@@ -597,6 +600,17 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         }
     }
 
+    private static final class BatchPump {
+        private final int limit;
+        private int nextIndex;
+        private int running;
+        private final java.util.concurrent.atomic.AtomicBoolean draining = new java.util.concurrent.atomic.AtomicBoolean();
+
+        private BatchPump(int size, int maxConcurrency) {
+            this.limit = maxConcurrency > 0 ? Math.min(maxConcurrency, Math.max(1, size)) : Integer.MAX_VALUE;
+        }
+    }
+
     @SuppressWarnings("unchecked")
     <B extends BatchCommand<C, P, R>, P, R> void batchExecute(C context, Context nodeContext, Span nodeSpan) {
         emitEvent(DagFlowEvent.Type.START, 1, 0, null, false, null, 0L);
@@ -605,17 +619,24 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         BatchStrategy strategy = batchNode.batchStrategy();
         Set<P> params = batchNode.batchParam(context);
         nodeSpan.setAttribute(DagFlowTracing.ATTR_BATCH_SIZE, (long) params.size());
-        if (!strategy.isAll() && strategy.getRequiredCount() > params.size()) {
+        if (!strategy.isAll() && !strategy.isPartial() && strategy.getRequiredCount() > params.size()) {
             throw new IllegalArgumentException("Batch required count exceeds parameter count");
         }
         List<Pair<P, CompletableFuture<R>>> items = new ArrayList<>();
+        List<Span> itemSpans = new ArrayList<>();
         for (P param : params) {
             CompletableFuture<R> child = new CompletableFuture<>();
             children.add(child);
             items.add(Pair.of(param, child));
+            Span itemSpan = DagFlowTracing.startBatchItemSpan(nodeContext, name, param);
+            itemSpans.add(itemSpan);
+            child.whenComplete((value, error) -> {
+                if (error == null) DagFlowTracing.endSpanOk(itemSpan);
+                else DagFlowTracing.endSpanError(itemSpan, error);
+            });
         }
         AtomicInteger successes = new AtomicInteger();
-        if (!strategy.isAll()) {
+        if (!strategy.isAll() && !strategy.isPartial()) {
             for (Pair<P, CompletableFuture<R>> item : items) {
                 item.getRight().whenComplete((value, error) -> {
                     if (error == null && successes.incrementAndGet() >= strategy.getRequiredCount()) {
@@ -627,28 +648,88 @@ public class DagNode<C extends DagFlowContext, T extends DagFlowCommand<C, ?>> {
         CompletableFuture.allOf(items.stream().map(Pair::getRight).toArray(CompletableFuture[]::new))
                 .whenComplete((value, error) -> {
                     if (getFuture().isDone() || lifecycle.isStopping()) return;
-                    if (strategy.isAll() && error == null) finishBatch(items, nodeSpan);
-                    else if (!strategy.isAll() && items.stream().filter(item -> !item.getRight().isCompletedExceptionally()).count() >= strategy.getRequiredCount()) finishBatch(items, nodeSpan);
-                    else failBatch(context, nodeContext, error != null ? error : new IllegalStateException("Insufficient successful batch items"));
-                });
-        for (Pair<P, CompletableFuture<R>> item : items) {
-            if (getFuture().isDone() || lifecycle.isStopping()) break;
-            Span itemSpan = DagFlowTracing.startBatchItemSpan(nodeContext, name, item.getLeft());
-            item.getRight().whenComplete((value, error) -> {
-                if (error == null) DagFlowTracing.endSpanOk(itemSpan);
-                else DagFlowTracing.endSpanError(itemSpan, error);
-            });
-            Context itemContext = nodeContext.with(itemSpan);
-            try {
-                dispatch(executor, itemContext.wrap(() -> {
-                    try (Scope ignored = itemSpan.makeCurrent()) {
-                        attemptExecute(item.getRight(), () -> batchNode.run(context, item.getLeft()), itemSpan, context, false, 0, null);
+                    long successCount = items.stream()
+                            .filter(item -> !item.getRight().isCompletedExceptionally() && !item.getRight().isCancelled())
+                            .count();
+                    nodeSpan.setAttribute(DagFlowTracing.ATTR_BATCH_FAILED, (long) (items.size() - successCount));
+                    if (strategy.isAll() && error == null) {
+                        finishBatch(items, nodeSpan);
+                    } else if (strategy.isPartial()) {
+                        if (items.isEmpty() || successCount > 0) {
+                            finishBatch(items, nodeSpan);
+                        } else {
+                            Throwable firstFailure = items.stream().map(item -> {
+                                try {
+                                    item.getRight().join();
+                                    return null;
+                                } catch (Throwable failure) {
+                                    return failure instanceof java.util.concurrent.CompletionException && failure.getCause() != null
+                                            ? failure.getCause() : failure;
+                                }
+                            }).filter(Objects::nonNull).findFirst()
+                                    .orElse(new IllegalStateException("All batch items failed"));
+                            failBatch(context, nodeContext, firstFailure);
+                        }
+                    } else if (!strategy.isAll() && successCount >= strategy.getRequiredCount()) {
+                        finishBatch(items, nodeSpan);
+                    } else {
+                        failBatch(context, nodeContext, error != null ? error
+                                : new IllegalStateException("Insufficient successful batch items"));
                     }
-                }));
-            } catch (java.util.concurrent.RejectedExecutionException rejection) {
-                item.getRight().completeExceptionally(rejection);
+                });
+
+        BatchPump pump = new BatchPump(items.size(), maxConcurrency);
+        drainBatch(pump, items, itemSpans, batchNode, executor, context, nodeContext);
+    }
+
+    /**
+     * Work-conserving batch item dispatcher that never exceeds {@code maxConcurrency} in-flight items.
+     * The non-reentrant draining guard prevents stack growth on synchronous executors or very fast items.
+     */
+    private <P, R> void drainBatch(BatchPump pump, List<Pair<P, CompletableFuture<R>>> items, List<Span> itemSpans,
+                                   BatchCommand<C, P, R> batchNode, Executor executor, C context, Context nodeContext) {
+        if (!pump.draining.compareAndSet(false, true)) return;
+        try {
+            while (true) {
+                int index;
+                synchronized (pump) {
+                    if (getFuture().isDone() || lifecycle.isStopping()
+                            || pump.running >= pump.limit || pump.nextIndex >= items.size()) {
+                        pump.draining.set(false);
+                        return;
+                    }
+                    index = pump.nextIndex++;
+                    pump.running++;
+                }
+                Pair<P, CompletableFuture<R>> item = items.get(index);
+                Span itemSpan = itemSpans.get(index);
+                CompletableFuture<R> child = item.getRight();
+                try {
+                    dispatch(executor, nodeContext.with(itemSpan).wrap(() -> {
+                        try (Scope ignored = itemSpan.makeCurrent()) {
+                            attemptExecute(child, () -> batchNode.run(context, item.getLeft()), itemSpan, context, false, 0, null);
+                        } finally {
+                            releaseBatchSlot(pump, items, itemSpans, batchNode, executor, context, nodeContext);
+                        }
+                    }));
+                } catch (Throwable submitFailure) {
+                    child.completeExceptionally(submitFailure);
+                    releaseBatchSlot(pump, items, itemSpans, batchNode, executor, context, nodeContext);
+                }
             }
+        } catch (Throwable unexpected) {
+            log.error("DagFlow batch dispatcher failed for node [{}]", name, unexpected);
+            pump.draining.set(false);
+            getFuture().completeExceptionally(unexpected);
         }
+    }
+
+    private <P, R> void releaseBatchSlot(BatchPump pump, List<Pair<P, CompletableFuture<R>>> items, List<Span> itemSpans,
+                                         BatchCommand<C, P, R> batchNode, Executor executor, C context, Context nodeContext) {
+        synchronized (pump) {
+            pump.running--;
+        }
+        drainBatch(pump, items, itemSpans, batchNode, executor, context, nodeContext);
     }
 
     /**
